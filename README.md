@@ -18,23 +18,99 @@
 
 ## Установка
 
-### 1. Извлечение прошивки
-
-Прошивка извлекается из официального обновления Apple с помощью скрипта из проекта `patjak/facetimehd-firmware`.
+## 1. Создание рабочего каталога
 
 ```sh
-# Клонируйте репозиторий с инструментом извлечения
-git clone https://github.com/patjak/facetimehd-firmware.git
-cd facetimehd-firmware
-
-# Запустите извлечение (потребуется curl, xz, cpio)
-make
-doas make install
+mkdir -p MyFirmware
+cd MyFirmware
 ```
 
-Скрипт скачает образ обновления Apple, извлечёт `facetimehd`-прошивку и установит её в `/usr/lib/firmware/facetimehd/` (или в `/lib/firmware/facetimehd/`).
+## 2. Установка необходимых утилит
 
-> Если в вашей системе нет `git`, скачайте zip-архив с GitHub и распакуйте вручную.
+```sh
+doas pkg_add curl xz gcpio
+```
+
+`curl` — для скачивания диапазона байт из DMG.
+`xz` — даёт `xzcat` для распаковки xz-потока.
+`gcpio` — GNU cpio (в OpenBSD ставится с префиксом `g`), понимает `--format odc` и умеет извлекать файл из неполного cpio-архива`.
+
+## 3. Загрузка диапазона из DMG и извлечение драйвера
+
+```sh
+curl -k -s -S -L -f --retry 3 --retry-delay 2 --http1.1 -N \
+  -r 204909802-207733123 \
+  'https://updates.cdn-apple.com/2019/cert/041-88431-20191011-e7ee7d98-2878-4cd9-bc0a-d98b3a1e24b1/OSXUpd10.11.5.dmg' \
+  | xzcat -q 2>/dev/null \
+  | gcpio --format odc -i -d './System/Library/Extensions/AppleCameraInterface.kext/Contents/MacOS/AppleCameraInterface'
+```
+
+Сообщение `xzcat: Unexpected end of input` подавлено через `2>/dev/null` — это ожидаемо, потому что диапазон байт обрезает xz-поток в конце, но `gcpio` успевает извлечь файл.
+
+## 4. Проверка, что драйвер извлечён
+
+```sh
+ls -l System/Library/Extensions/AppleCameraInterface.kext/Contents/MacOS/AppleCameraInterface
+```
+
+Файл должен существовать и иметь размер около 800 КБ.
+
+## 5. Перенос драйвера в текущий каталог
+
+```sh
+mv System/Library/Extensions/AppleCameraInterface.kext/Contents/MacOS/AppleCameraInterface .
+rm -rf System
+```
+
+## 6. Проверка хеша драйвера
+
+```sh
+sha256 -r AppleCameraInterface
+```
+
+Ожидается:
+
+```
+f56e68a880b65767335071531a1c75f3cfd4958adc6d871adf8dbf3b788e8ee1 AppleCameraInterface
+```
+
+## 7. Извлечение прошивки из драйвера
+
+Смещение прошивки внутри драйвера — `81920`, размер — `603715` байт, внутри gzip.
+
+```sh
+dd if=AppleCameraInterface of=firmware.bin.tmp bs=1 skip=81920 count=603715
+zcat firmware.bin.tmp > firmware.bin
+rm -f firmware.bin.tmp
+```
+
+## 8. Проверка хеша прошивки
+
+```sh
+sha256 -r firmware.bin
+```
+
+Ожидается:
+
+```
+e3e6034a67dfdaa27672dd547698bbc5b33f47f1fc7f5572a2fb68ea09d32d3d firmware.bin
+```
+
+## 9. Установка прошивки в `/etc/firmware/facetimehd/`
+
+```sh
+doas mkdir -p /etc/firmware/facetimehd
+doas install -m 644 firmware.bin /etc/firmware/facetimehd/firmware.bin
+```
+
+## 10. Проверка результата
+
+```sh
+ls -l /etc/firmware/facetimehd/firmware.bin
+```
+
+Готово: прошивка 1.43.0 лежит по пути `/etc/firmware/facetimehd/firmware.bin`.
+
 
 ### 2. Сборка драйвера
 
