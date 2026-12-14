@@ -1,0 +1,18 @@
+--- /dev/null
++++ b/sys/arch/amd64/conf/S206LAT75FNSTABLE.MP
+@@ -0,0 +1,15 @@
++include "arch/amd64/conf/GENERIC.MP"
++facetimehd* at pci? dev ? function ? flags 0x67
++video* at facetimehd?
++option FTHD_VM156
++option FTHD_VM157
++option FTHD_VM158
++option FTHD_SCHED180
++option FTHD_OWNER182
++option FTHD_ACTIVE56
++option FTHD_ACTIVE57
++option FTHD_REOPEN58
++option FTHD_IO59
++option FTHD_START61
++option FTHD_START62
++option FTHD_SHORT63
