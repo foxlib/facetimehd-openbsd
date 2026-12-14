@@ -1,0 +1,835 @@
+--- a/sys/arch/amd64/amd64/acpi_machdep.c
++++ b/sys/arch/amd64/amd64/acpi_machdep.c
+@@ -17,6 +17,7 @@
+ 
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/timetc.h>
+ #include <sys/clockintr.h>
+ #include <sys/memrange.h>
+ #include <sys/proc.h>
+@@ -449,6 +450,7 @@
+ #endif
+ 
+ 		acpi_sleep_pm(sc, state);
++		tc_pm_tsc_thaw();
+ 		printf("%s: acpi_sleep_pm failed", DEVNAME(sc));
+ 		return (ECANCELED);
+ 	}
+@@ -456,6 +458,9 @@
+ 	if (curcpu()->ci_feature_sefflags_edx & SEFF0EDX_IBT)
+ 		lcr4(rcr4() | CR4_CET);
+ 
++	/* New TSC epoch: rebase before any resume-time clock readers. */
++	tc_pm_tsc_thaw();
++
+ 	/* Reset the vectors */
+ 	sc->sc_facs->wakeup_vector = 0;
+ 	if (sc->sc_facs->length > 32 && sc->sc_facs->version >= 1)
+--- a/sys/arch/amd64/amd64/tsc.c
++++ b/sys/arch/amd64/amd64/tsc.c
+@@ -382,6 +382,7 @@
+ 	}
+ 
+ 	tc_init(&tsc_timecounter);
++	tc_bootwide_start(&tsc_timecounter);
+ }
+ 
+ void
+--- a/sys/dev/acpi/acpi.c
++++ b/sys/dev/acpi/acpi.c
+@@ -18,6 +18,9 @@
+ 
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#ifdef __amd64__
++#include <sys/timetc.h>
++#endif
+ #include <sys/device.h>
+ #include <sys/malloc.h>
+ #include <sys/pool.h>
+@@ -2609,6 +2612,10 @@
+ 	acpi_write_pmreg(sc, ACPIREG_PM1A_CNT, 0, rega);
+ 	acpi_write_pmreg(sc, ACPIREG_PM1B_CNT, 0, regb);
+ 
++#ifdef __amd64__
++	/* Save awake time before the hardware transition can reset TSC. */
++	tc_pm_tsc_freeze();
++#endif
+ 	/* Loop on WAK_STS, setting the SLP_EN bits once in a while */
+ 	rega |= ACPI_PM1_SLP_EN;
+ 	regb |= ACPI_PM1_SLP_EN;
+--- a/sys/dev/acpi/acpi_x86.c
++++ b/sys/dev/acpi/acpi_x86.c
+@@ -18,6 +18,9 @@
+ 
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#ifdef __amd64__
++#include <sys/timetc.h>
++#endif
+ #include <sys/device.h>
+ 
+ #include <dev/acpi/acpireg.h>
+@@ -70,6 +73,10 @@
+ 		}
+ 	}
+ 
++#ifdef __amd64__
++	/* This experiment handles S3 only; keep S0/S4 on the original path. */
++	tc_pm_tsc_prepare(sc->sc_state == ACPI_STATE_S3);
++#endif
+ 	/* 1st suspend AML step: _TTS(tostate) */
+ 	if (sc->sc_state != ACPI_STATE_S0) {
+ 		if (aml_node_setval(sc, sc->sc_tts, sc->sc_state) != 0)
+--- a/sys/dev/acpi/acpibtn.c
++++ b/sys/dev/acpi/acpibtn.c
+@@ -136,14 +136,24 @@
+ 		acpibtn_setpsw(lid->abl_softc, 0);
+ }
+ 
++/* S206SLEEPFIX1: arm wake-on-open only while the lid is closed. */
++
+ void
+ acpibtn_enable_psw(void)
+ {
+ 	struct acpi_lid		*lid;
++	int64_t val;
++	int error, psw;
+ 
+-	/* enable _LID for wakeup */
+-	SLIST_FOREACH(lid, &acpibtn_lids, abl_link)
+-		acpibtn_setpsw(lid->abl_softc, 1);
++	SLIST_FOREACH(lid, &acpibtn_lids, abl_link) {
++		/* Preserve the original arming if _LID cannot be evaluated. */
++		psw = 1;
++		error = aml_evalinteger(lid->abl_softc->sc_acpi,
++		    lid->abl_softc->sc_devnode, "_LID", 0, NULL, &val);
++		if (error == 0 && val != 0)
++			psw = 0;
++		acpibtn_setpsw(lid->abl_softc, psw);
++	}
+ }
+ 
+ int
+--- a/sys/dev/acpi/acpiec.c
++++ b/sys/dev/acpi/acpiec.c
+@@ -45,6 +45,8 @@
+ 
+ void		acpiec_read(struct acpiec_softc *, uint8_t, int, uint8_t *);
+ void		acpiec_write(struct acpiec_softc *, uint8_t, int, uint8_t *);
++uint8_t		acpiec_read_smbus_byte(struct acpiec_softc *, uint8_t);
++void		acpiec_write_smbus_byte(struct acpiec_softc *, uint8_t, uint8_t);
+ 
+ int		acpiec_getcrs(struct acpiec_softc *,
+ 		    struct acpi_attach_args *);
+@@ -213,8 +215,9 @@
+ 		acpiec_write_cmd(sc, EC_CMD_BD);
+ }
+ 
+-void
+-acpiec_read(struct acpiec_softc *sc, uint8_t addr, int len, uint8_t *buffer)
++static void
++acpiec_read_bytes(struct acpiec_softc *sc, uint8_t addr, int len,
++    uint8_t *buffer, int burst)
+ {
+ 	int			reg;
+ 
+@@ -225,15 +228,18 @@
+ 	 */
+ 	dnprintf(20, "%s: read %d, %d\n", DEVNAME(sc), (int)addr, len);
+ 	sc->sc_ecbusy = 1;
+-	acpiec_burst_enable(sc);
++	if (burst)
++		acpiec_burst_enable(sc);
+ 	for (reg = 0; reg < len; reg++)
+ 		buffer[reg] = acpiec_read_1(sc, addr + reg);
+-	acpiec_burst_disable(sc);
++	if (burst)
++		acpiec_burst_disable(sc);
+ 	sc->sc_ecbusy = 0;
+ }
+ 
+-void
+-acpiec_write(struct acpiec_softc *sc, uint8_t addr, int len, uint8_t *buffer)
++static void
++acpiec_write_bytes(struct acpiec_softc *sc, uint8_t addr, int len,
++    uint8_t *buffer, int burst)
+ {
+ 	int			reg;
+ 
+@@ -244,13 +250,48 @@
+ 	 */
+ 	dnprintf(20, "%s: write %d, %d\n", DEVNAME(sc), (int)addr, len);
+ 	sc->sc_ecbusy = 1;
+-	acpiec_burst_enable(sc);
++	if (burst)
++		acpiec_burst_enable(sc);
+ 	for (reg = 0; reg < len; reg++)
+ 		acpiec_write_1(sc, addr + reg, buffer[reg]);
+-	acpiec_burst_disable(sc);
++	if (burst)
++		acpiec_burst_disable(sc);
+ 	sc->sc_ecbusy = 0;
+ }
+ 
++
++void
++acpiec_read(struct acpiec_softc *sc, uint8_t addr, int len, uint8_t *buffer)
++{
++	acpiec_read_bytes(sc, addr, len, buffer, 1);
++}
++
++void
++acpiec_write(struct acpiec_softc *sc, uint8_t addr, int len, uint8_t *buffer)
++{
++	acpiec_write_bytes(sc, addr, len, buffer, 1);
++}
++
++/* SBS single-byte accesses retain the original burst path during boot. */
++uint8_t
++acpiec_read_smbus_byte(struct acpiec_softc *sc, uint8_t addr)
++{
++	uint8_t val;
++
++	if (!cold)
++		KERNEL_ASSERT_LOCKED();
++	acpiec_read_bytes(sc, addr, 1, &val, cold != 0);
++	return val;
++}
++
++void
++acpiec_write_smbus_byte(struct acpiec_softc *sc, uint8_t addr, uint8_t val)
++{
++	if (!cold)
++		KERNEL_ASSERT_LOCKED();
++	acpiec_write_bytes(sc, addr, 1, &val, cold != 0);
++}
++
+ int
+ acpiec_match(struct device *parent, void *match, void *aux)
+ {
+--- a/sys/dev/acpi/acpisbs.c
++++ b/sys/dev/acpi/acpisbs.c
+@@ -27,6 +27,7 @@
+ #include <sys/systm.h>
+ #include <sys/device.h>
+ #include <sys/malloc.h>
++#include <sys/rwlock.h>
+ 
+ #include <machine/apmvar.h>
+ 
+@@ -124,7 +125,8 @@
+ };
+ 
+ extern void acpiec_read(struct acpiec_softc *, uint8_t, int, uint8_t *);
+-extern void acpiec_write(struct acpiec_softc *, uint8_t, int, uint8_t *);
++extern uint8_t acpiec_read_smbus_byte(struct acpiec_softc *, uint8_t);
++extern void acpiec_write_smbus_byte(struct acpiec_softc *, uint8_t, uint8_t);
+ 
+ int	acpisbs_match(struct device *, void *, void *);
+ void	acpisbs_attach(struct device *, struct device *, void *);
+@@ -132,6 +134,7 @@
+ void	acpisbs_setup_sensors(struct acpisbs_softc *);
+ void	acpisbs_refresh_sensors(struct acpisbs_softc *);
+ void	acpisbs_read(struct acpisbs_softc *);
++static void acpisbs_read_all(struct acpisbs_softc *, int);
+ int	acpisbs_notify(struct aml_node *, int, void *);
+ 
+ int	acpi_smbus_read(struct acpisbs_softc *, uint8_t, uint8_t, int, void *);
+@@ -227,14 +230,21 @@
+ void
+ acpisbs_read(struct acpisbs_softc *sc)
+ {
+-	int i;
++	acpisbs_read_all(sc, 0);
++}
++
++static void
++acpisbs_read_all(struct acpisbs_softc *sc, int cooperate)
++{
++	int i, error;
+ 
+ 	for (i = 0; i < nitems(acpisbs_battery_checks); i++) {
+ 		const struct acpisbs_battery_check check =
+ 		    acpisbs_battery_checks[i];
+ 		void *p = (void *)&sc->sc_battery + check.offset;
+ 
+-		acpi_smbus_read(sc, check.mode, check.command, check.len, p);
++		error = acpi_smbus_read(sc, check.mode, check.command,
++		    check.len, p);
+ 
+ 		if (check.mode == SMBUS_READ_BLOCK)
+ 			DPRINTF(("%s: %s: %s\n", sc->sc_dev.dv_xname,
+@@ -258,6 +268,23 @@
+ 			else
+ 				sc->sc_battery.units = ACPISBS_UNITS_MA;
+ 		}
++
++		/*
++		 * Yield only after a completed SMBus request, from the
++		 * notification path. Keep the ACPI lock across yield().
++		 */
++		if (cooperate && !cold && error == 0 &&
++		    i + 1 < nitems(acpisbs_battery_checks)) {
++			extern int aml_busy;
++
++			KERNEL_ASSERT_LOCKED();
++			rw_assert_wrlock(&sc->sc_acpi->sc_lck);
++			if (aml_busy == 0) {
++				yield();
++				KERNEL_ASSERT_LOCKED();
++				rw_assert_wrlock(&sc->sc_acpi->sc_lck);
++			}
++		}
+ 	}
+ }
+ 
+@@ -317,12 +344,29 @@
+ 
+ 			switch (check.sensor_type) {
+ 			case SENSOR_AMPS:
+-				sc->sc_sensors[i].value = *ival * 100;
++				/* SBS Current/AverageCurrent are signed mA. */
++				if (check.command == SMBATT_CMD_CURRENT ||
++				    check.command == SMBATT_CMD_AVERAGE_CURRENT)
++					sc->sc_sensors[i].value =
++					    (int64_t)(int16_t)*ival * 1000;
++				else
++					/* ChargingCurrent is unsigned mA. */
++					sc->sc_sensors[i].value =
++					    (int64_t)*ival * 1000;
+ 				break;
+ 
+ 			case SENSOR_AMPHOUR:
+ 			case SENSOR_WATTHOUR:
+-				sc->sc_sensors[i].value = *ival * 10000;
++				/* SBS capacity is mAh or 10 mWh, by BatteryMode. */
++				if (sc->sc_battery.units == ACPISBS_UNITS_MW) {
++					sc->sc_sensors[i].type = SENSOR_WATTHOUR;
++					sc->sc_sensors[i].value =
++					    (int64_t)*ival * 10000;
++				} else {
++					sc->sc_sensors[i].type = SENSOR_AMPHOUR;
++					sc->sc_sensors[i].value =
++					    (int64_t)*ival * 1000;
++				}
+ 				break;
+ 
+ 			case SENSOR_PERCENT:
+@@ -336,9 +380,8 @@
+ 				break;
+ #endif
+ 			case SENSOR_TEMP:
+-				/* .1 degK */
+-				sc->sc_sensors[i].value = (*ival * 10000) +
+-				    273150000;
++				/* SBS 0.1 kelvin -> sensor microkelvin. */
++				sc->sc_sensors[i].value = (int64_t)*ival * 100000;
+ 				break;
+ 
+ 			case SENSOR_VOLTS_DC:
+@@ -398,7 +441,7 @@
+ 		 */
+ 		timersub(&now, &sc->sc_lastpoll, &diff);
+ 		if (diff.tv_sec > ACPISBS_POLL_FREQ) {
+-			acpisbs_read(sc);
++			acpisbs_read_all(sc, 1);
+ 			acpisbs_refresh_sensors(sc);
+ 			acpi_record_event(sc->sc_acpi, APM_POWER_CHANGE);
+ 			getmicrouptime(&sc->sc_lastpoll);
+@@ -419,12 +462,16 @@
+ 	uint8_t addr = SMBATT_ADDRESS;
+ 	uint8_t val;
+ 
+-	acpiec_write(sc->sc_ec, sc->sc_ec_base + SMBUS_ADDR, 1, &addr);
+-	acpiec_write(sc->sc_ec, sc->sc_ec_base + SMBUS_CMD, 1, &cmd);
+-	acpiec_write(sc->sc_ec, sc->sc_ec_base + SMBUS_PRTCL, 1, &type);
++	acpiec_write_smbus_byte(sc->sc_ec, sc->sc_ec_base + SMBUS_ADDR,
++	    addr);
++	acpiec_write_smbus_byte(sc->sc_ec, sc->sc_ec_base + SMBUS_CMD,
++	    cmd);
++	acpiec_write_smbus_byte(sc->sc_ec, sc->sc_ec_base + SMBUS_PRTCL,
++	    type);
+ 
+ 	for (j = SMBUS_TIMEOUT; j > 0; j--) {
+-		acpiec_read(sc->sc_ec, sc->sc_ec_base + SMBUS_PRTCL, 1, &val);
++		val = acpiec_read_smbus_byte(sc->sc_ec,
++		    sc->sc_ec_base + SMBUS_PRTCL);
+ 		if (val == 0)
+ 			break;
+ 	}
+@@ -434,7 +481,8 @@
+ 		return 1;
+ 	}
+ 
+-	acpiec_read(sc->sc_ec, sc->sc_ec_base + SMBUS_STS, 1, &val);
++	val = acpiec_read_smbus_byte(sc->sc_ec,
++	    sc->sc_ec_base + SMBUS_STS);
+ 	if (val & SMBUS_STS_MASK) {
+ 		printf("%s: %s: error reading status: 0x%x\n",
+ 		    sc->sc_dev.dv_xname, __func__, addr);
+@@ -455,14 +503,15 @@
+ 		bzero(buf, len);
+ 
+ 		/* find number of bytes to read */
+-		acpiec_read(sc->sc_ec, sc->sc_ec_base + SMBUS_BCNT, 1, &val);
++		val = acpiec_read_smbus_byte(sc->sc_ec,
++		    sc->sc_ec_base + SMBUS_BCNT);
+ 		val &= 0x1f;
+ 		if (len > val)
+ 			len = val;
+ 
+ 		for (j = 0; j < len; j++) {
+-			acpiec_read(sc->sc_ec, sc->sc_ec_base + SMBUS_DATA + j,
+-			    1, &val);
++			val = acpiec_read_smbus_byte(sc->sc_ec,
++			    sc->sc_ec_base + SMBUS_DATA + j);
+ 			((char *)buf)[j] = val;
+ 		}
+ 		break;
+--- a/sys/dev/vmm/vmm.c
++++ b/sys/dev/vmm/vmm.c
+@@ -139,6 +139,16 @@
+ 		vmm_activate_machdep(self, act);
+ 		break;
+ 	case DVACT_WAKEUP:
++		/* A previous device may have refused QUIESCE before we ran. */
++		rw_enter_read(&vmm_softc->sc_slock);
++		if (vmm_softc->sc_status == VMM_ACTIVE) {
++			rw_exit_read(&vmm_softc->sc_slock);
++			printf("%s: VMM55 WAKEUP skipped: quiesce not reached\n",
++			    self->dv_xname);
++			return (0);
++		}
++		KASSERT(vmm_softc->sc_status == VMM_SUSPENDED);
++		rw_exit_read(&vmm_softc->sc_slock);
+ 		vmm_activate_machdep(self, act);
+ 
+ 		/* Set the device back to active. */
+--- a/sys/kern/kern_clock.c
++++ b/sys/kern/kern_clock.c
+@@ -141,6 +141,9 @@
+ void
+ hardclock(struct clockframe *frame)
+ {
++#ifdef __amd64__
++	tc_bootwide_finish();
++#endif
+ 	tc_ticktock();
+ 	ticks++;
+ 	jiffies++;
+--- a/sys/kern/kern_tc.c
++++ b/sys/kern/kern_tc.c
+@@ -79,6 +79,12 @@
+ 	int64_t			th_adjustment;		/* [W] */
+ 	u_int64_t		th_scale;		/* [W] */
+ 	u_int	 		th_offset_count;	/* [W] */
++#ifdef __amd64__
++	uint64_t		th_boot_count;		/* [W] */
++	int			th_boot_wide;		/* [W] */
++	uint64_t		th_pm_count;		/* [W] */
++	int			th_pm_mode;		/* [W] */
++#endif
+ 	struct bintime		th_boottime;		/* [T,W] */
+ 	struct bintime		th_offset;		/* [W] */
+ 	struct bintime		th_naptime;		/* [W] */
+@@ -122,9 +128,173 @@
+ 
+ static int timestepwarnings;
+ 
++#ifdef __amd64__
++extern uint64_t (*tsc_rdtsc)(void);
++static struct timecounter *tc_bootwide_counter;
++static int tc_bootwide_done;
++#endif
++
+ void ntp_update_second(struct timehands *);
+ void tc_windup(struct bintime *, struct bintime *, int64_t *);
+ 
++#ifdef __amd64__
++/* Experimental BSP-only full-width TSC phase, before the first hardclock. */
++void
++tc_bootwide_start(struct timecounter *tc)
++{
++	if (!cold || tc_bootwide_done || tc_bootwide_counter != NULL ||
++	    timecounter != tc || strcmp(tc->tc_name, "tsc") != 0 ||
++	    tc->tc_counter_mask != ~0u || tc->tc_quality < 0 ||
++	    tc->tc_frequency == 0 || tsc_rdtsc == NULL)
++		return;
++	mtx_enter(&windup_mtx);
++	/* First activate the registered TSC using the normal handoff. */
++	if (timehands->th_counter != tc)
++		tc_windup(NULL, NULL, NULL);
++	/* Then publish the full-width anchor with the TSC scale in place. */
++	tc_bootwide_counter = tc;
++	tc_windup(NULL, NULL, NULL);
++	mtx_leave(&windup_mtx);
++}
++
++/* The next successful windup consumes the wide delta before turning it off. */
++void
++tc_bootwide_finish(void)
++{
++	tc_bootwide_done = 1;
++}
++
++static inline void
++tc_bootwide_convert(uint64_t delta, uint64_t scale, struct bintime *bt)
++{
++	unsigned __int128 product;
++
++	product = (unsigned __int128)delta * scale;
++	bt->sec = product >> 64;
++	bt->frac = (uint64_t)product;
++}
++#endif
++
++#ifdef __amd64__
++/* S206TCPM1: BSP-only TSC epochs while ordinary clock ticks are stopped.
++ * NORMAL -> WIDE -> FROZEN -> WIDE -> NORMAL.  No delta spans S3.
++ * Writers hold windup_mtx; readers use the existing timehands generation.
++ */
++#define TC_PM_NORMAL 0
++#define TC_PM_WIDE 1
++#define TC_PM_FROZEN 2
++static struct timecounter *tc_pm_counter;
++static int tc_pm_mode;
++static int tc_pm_prepared;
++static int tc_pm_entered;
++static u_int tc_pm_freezes, tc_pm_thaws;
++static uint64_t tc_pm_before, tc_pm_after;
++static struct bintime tc_pm_at[5];
++
++void
++tc_pm_tsc_prepare(int enable)
++{
++	mtx_enter(&windup_mtx);
++	if (tc_pm_mode == TC_PM_NORMAL)
++		tc_pm_prepared = enable;
++	mtx_leave(&windup_mtx);
++}
++
++int
++tc_pm_tsc_begin(void)
++{
++	struct timecounter *tc;
++	int started = 0;
++	extern int tsc_is_invariant;
++
++	mtx_enter(&windup_mtx);
++	if (tc_pm_mode != TC_PM_NORMAL) {
++		mtx_leave(&windup_mtx);
++		return 0;
++	}
++	tc_pm_entered = 0;
++	tc_pm_freezes = tc_pm_thaws = 0;
++	tc_pm_before = tc_pm_after = 0;
++	memset(tc_pm_at, 0, sizeof(tc_pm_at));
++	tc = timecounter;
++	if (tc_pm_prepared && tc_bootwide_done && tsc_is_invariant &&
++	    tsc_rdtsc != NULL && strcmp(tc->tc_name, "tsc") == 0 &&
++	    tc->tc_counter_mask == ~0u && tc->tc_frequency != 0 &&
++	    timehands->th_counter == tc && !timehands->th_boot_wide) {
++		tc_pm_counter = tc;
++		tc_pm_mode = TC_PM_WIDE;
++		tc_windup(NULL, NULL, NULL);
++		tc_pm_at[0] = timehands->th_offset;
++		tc_pm_entered = started = 1;
++	}
++	mtx_leave(&windup_mtx);
++	return started;
++}
++
++void
++tc_pm_tsc_freeze(void)
++{
++	mtx_enter(&windup_mtx);
++	if (tc_pm_mode == TC_PM_WIDE) {
++		tc_pm_mode = TC_PM_FROZEN;
++		tc_windup(NULL, NULL, NULL);
++		tc_pm_before = timehands->th_pm_count;
++		tc_pm_at[1] = timehands->th_offset;
++		tc_pm_freezes++;
++	}
++	mtx_leave(&windup_mtx);
++}
++
++void
++tc_pm_tsc_thaw(void)
++{
++	mtx_enter(&windup_mtx);
++	if (tc_pm_mode == TC_PM_FROZEN) {
++		tc_pm_mode = TC_PM_WIDE;
++		/* The old frozen timehands contributes zero elapsed time. */
++		tc_windup(NULL, NULL, NULL);
++		tc_pm_after = timehands->th_pm_count;
++		tc_pm_at[2] = timehands->th_offset;
++		tc_pm_thaws++;
++	}
++	mtx_leave(&windup_mtx);
++}
++
++void
++tc_pm_tsc_finish(void)
++{
++	mtx_enter(&windup_mtx);
++	if (tc_pm_mode != TC_PM_NORMAL) {
++		tc_pm_mode = TC_PM_NORMAL;
++		/* Consume the final awake 64-bit delta before normal ticks. */
++		tc_windup(NULL, NULL, NULL);
++		tc_pm_at[3] = timehands->th_offset;
++		tc_pm_at[4] = timehands->th_naptime;
++		tc_pm_counter = NULL;
++	}
++	tc_pm_prepared = 0;
++	mtx_leave(&windup_mtx);
++}
++
++void
++tc_pm_tsc_report(void)
++{
++	static const char *names[] = { "begin", "freeze", "thaw", "finish", "naptime" };
++	struct timespec ts;
++	u_int i;
++	printf("TCPM1 entered=%d freezes=%u thaws=%u mode=%d before=%llu after=%llu\n",
++	    tc_pm_entered, tc_pm_freezes, tc_pm_thaws, tc_pm_mode,
++	    (unsigned long long)tc_pm_before, (unsigned long long)tc_pm_after);
++	if (tc_pm_entered)
++		for (i = 0; i < nitems(tc_pm_at); i++) {
++			BINTIME_TO_TIMESPEC(&tc_pm_at[i], &ts);
++			printf("TCPM1 time stage=%s sec=%lld nsec=%ld\n", names[i],
++			    (long long)ts.tv_sec, ts.tv_nsec);
++		}
++}
++
++#endif
++
+ /*
+  * Return the difference between the timehands' counter value now and what
+  * was when we copied it to the timehands' offset_count.
+@@ -139,6 +309,31 @@
+ 	    tc->tc_counter_mask);
+ }
+ 
++/* Keep the normal 32-bit path outside the experimental early phase. */
++static inline void
++tc_delta_bintime(struct timehands *th, struct bintime *bt)
++{
++#ifdef __amd64__
++	if (th->th_pm_mode == TC_PM_FROZEN) {
++		bt->sec = bt->frac = 0;
++		return;
++	}
++	if (th->th_pm_mode == TC_PM_WIDE) {
++		uint64_t now = tsc_rdtsc();
++		/* Unexpected backwards TSC within an awake epoch: do not wrap. */
++		tc_bootwide_convert(now >= th->th_pm_count ?
++		    now - th->th_pm_count : 0, th->th_scale, bt);
++		return;
++	}
++	if (th->th_boot_wide) {
++		tc_bootwide_convert(tsc_rdtsc() - th->th_boot_count,
++		    th->th_scale, bt);
++		return;
++	}
++#endif
++	TIMECOUNT_TO_BINTIME(tc_delta(th), th->th_scale, bt);
++}
++
+ /*
+  * Functions for reading the time.  We have to loop until we are sure that
+  * the timehands that we operated on was not updated under our feet.  See
+@@ -188,7 +383,7 @@
+ 		th = timehands;
+ 		gen = th->th_generation;
+ 		membar_consumer();
+-		TIMECOUNT_TO_BINTIME(tc_delta(th), th->th_scale, bt);
++		tc_delta_bintime(th, bt);
+ 		bintimeadd(bt, &th->th_offset, bt);
+ 		membar_consumer();
+ 	} while (gen == 0 || gen != th->th_generation);
+@@ -277,7 +472,7 @@
+ 		th = timehands;
+ 		gen = th->th_generation;
+ 		membar_consumer();
+-		TIMECOUNT_TO_BINTIME(tc_delta(th), th->th_scale, bt);
++		tc_delta_bintime(th, bt);
+ 		bintimeadd(bt, &th->th_offset, bt);
+ 		bintimesub(bt, &th->th_naptime, bt);
+ 		membar_consumer();
+@@ -327,7 +522,7 @@
+ 		th = timehands;
+ 		gen = th->th_generation;
+ 		membar_consumer();
+-		TIMECOUNT_TO_BINTIME(tc_delta(th), th->th_scale, bt);
++		tc_delta_bintime(th, bt);
+ 		bintimeadd(bt, &th->th_offset, bt);
+ 		bintimeadd(bt, &th->th_boottime, bt);
+ 		membar_consumer();
+@@ -661,6 +856,12 @@
+ 	struct timehands *th, *tho;
+ 	u_int64_t scale;
+ 	u_int delta, ncount, ogen;
++#ifdef __amd64__
++	uint64_t boot_count = 0;
++	int boot_wide;
++	uint64_t pm_count = 0;
++	int pm_mode, pm_path;
++#endif
+ 
+ 	if (new_boottime != NULL || new_adjtimedelta != NULL)
+ 		rw_assert_wrlock(&tc_lock);
+@@ -685,14 +886,63 @@
+ 	 * changing timecounters, a counter value from the new timecounter.
+ 	 * Update the offset fields accordingly.
+ 	 */
+-	delta = tc_delta(th);
++#ifdef __amd64__
++	/* A change away from the original TSC ends this one-shot phase. */
++	if (th->th_boot_wide && active_tc != tc_bootwide_counter)
++		tc_bootwide_done = 1;
++	boot_wide = tc_bootwide_counter != NULL && !tc_bootwide_done &&
++	    th->th_counter == tc_bootwide_counter &&
++	    active_tc == tc_bootwide_counter;
++	pm_mode = tc_pm_counter != NULL &&
++	    th->th_counter == tc_pm_counter && active_tc == tc_pm_counter ?
++	    tc_pm_mode : TC_PM_NORMAL;
++	pm_path = th->th_pm_mode != TC_PM_NORMAL || pm_mode != TC_PM_NORMAL;
++	if (pm_path) {
++		pm_count = tsc_rdtsc();
++		if (th->th_pm_mode == TC_PM_FROZEN) {
++			bt.sec = bt.frac = 0;
++			delta = 0;
++		} else if (th->th_pm_mode == TC_PM_WIDE) {
++			tc_bootwide_convert(pm_count >= th->th_pm_count ?
++			    pm_count - th->th_pm_count : 0, th->th_scale, &bt);
++			delta = ((u_int)pm_count - th->th_offset_count) &
++			    th->th_counter->tc_counter_mask;
++		} else {
++			delta = ((u_int)pm_count - th->th_offset_count) &
++			    th->th_counter->tc_counter_mask;
++			TIMECOUNT_TO_BINTIME(delta, th->th_scale, &bt);
++		}
++	} else if (th->th_boot_wide || boot_wide) {
++		boot_count = tsc_rdtsc();
++		delta = ((u_int)boot_count - th->th_offset_count) &
++		    th->th_counter->tc_counter_mask;
++		if (th->th_boot_wide)
++			tc_bootwide_convert(boot_count - th->th_boot_count,
++			    th->th_scale, &bt);
++		else
++			TIMECOUNT_TO_BINTIME(delta, th->th_scale, &bt);
++	} else
++#endif
++	{
++		delta = tc_delta(th);
++		TIMECOUNT_TO_BINTIME(delta, th->th_scale, &bt);
++	}
+ 	if (th->th_counter != active_tc)
+ 		ncount = active_tc->tc_get_timecount(active_tc);
+ 	else
+ 		ncount = 0;
+ 	th->th_offset_count += delta;
+ 	th->th_offset_count &= th->th_counter->tc_counter_mask;
+-	TIMECOUNT_TO_BINTIME(delta, th->th_scale, &bt);
++#ifdef __amd64__
++	th->th_boot_count = boot_count;
++	th->th_boot_wide = boot_wide;
++	th->th_pm_count = pm_count;
++	th->th_pm_mode = pm_mode;
++	/* Also seed the low-width anchor in the new post-S3 TSC epoch. */
++	if (pm_path)
++		th->th_offset_count = (u_int)pm_count &
++		    th->th_counter->tc_counter_mask;
++#endif
+ 	bintimeadd(&th->th_offset, &bt, &th->th_offset);
+ 
+ 	/*
+--- a/sys/kern/subr_suspend.c
++++ b/sys/kern/subr_suspend.c
+@@ -23,6 +23,9 @@
+ #include <sys/reboot.h>
+ #include <sys/sensors.h>
+ #include <sys/sysctl.h>
++#ifdef __amd64__
++#include <sys/timetc.h>
++#endif
+ #include <sys/mount.h>
+ #include <sys/syscallargs.h>
+ #include <dev/wscons/wsdisplayvar.h>
+@@ -55,6 +58,9 @@
+ sleep_state(void *v, int mode)
+ {
+ 	int error, s;
++#ifdef __amd64__
++	int tc_pm_attempted;
++#endif
+ 	extern int perflevel;
+ 	size_t rndbuflen;
+ 	char *rndbuf;
+@@ -68,6 +74,9 @@
+ 	sleep_mode = mode;
+ 
+ top:
++#ifdef __amd64__
++	tc_pm_attempted = 0;
++#endif
+ 	error = ENXIO;
+ 	rndbuf = NULL;
+ 	rndbuflen = 0;
+@@ -139,6 +148,12 @@
+ #endif /* HIBERNATE */
+ 
+ 	resettodr();
++#ifdef __amd64__
++	if (sleep_mode == SLEEP_SUSPEND) {
++		tc_pm_attempted = 1;
++		(void)tc_pm_tsc_begin();
++	}
++#endif
+ 
+ 	s = splhigh();
+ 	intr_disable();	/* PSL_I for resume; PIC/APIC broken until repair */
+@@ -190,6 +205,9 @@
+ 	inittodr(gettime());
+ 	clockintr_cpu_init(NULL);
+ 	clockintr_trigger();
++#ifdef __amd64__
++	tc_pm_tsc_finish();
++#endif
+ 
+ 	resume_time = getuptime();
+ 
+@@ -227,6 +245,12 @@
+ 	if (cpu_setperf != NULL)
+ 		cpu_setperf(perflevel);	/* Restore hw.setperf */
+ 	sleep_mode = suspend_finish(v);
++#ifdef __amd64__
++	if (tc_pm_attempted)
++		tc_pm_tsc_report();
++	else
++		printf("TCPM1 skipped before timecounter phase\n");
++#endif
+ 	if (sleep_mode != SLEEP_RESUME)
+ 		goto top;
+ 	resume_time = getuptime();
+--- a/sys/sys/timetc.h
++++ b/sys/sys/timetc.h
+@@ -116,6 +116,16 @@
+ void	tc_setclock(const struct timespec *ts);
+ void	tc_setrealtimeclock(const struct timespec *ts);
+ void	tc_ticktock(void);
++#ifdef __amd64__
++void	tc_bootwide_start(struct timecounter *);
++void	tc_bootwide_finish(void);
++void	tc_pm_tsc_prepare(int);
++int	tc_pm_tsc_begin(void);
++void	tc_pm_tsc_freeze(void);
++void	tc_pm_tsc_thaw(void);
++void	tc_pm_tsc_finish(void);
++void	tc_pm_tsc_report(void);
++#endif
+ void	inittimecounter(void);
+ int	sysctl_tc(int *, u_int, void *, size_t *, void *, size_t);
+ void	tc_adjfreq(int64_t *, int64_t *);
