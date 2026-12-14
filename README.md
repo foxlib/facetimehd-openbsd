@@ -1,213 +1,101 @@
-Драйвер камеры **FaceTime HD** (Broadcom `14e4:1570`) для **OpenBSD 8.0-stable amd64**.
+# FaceTime HD для OpenBSD
 
-Драйвер написан по мотивам проекта [patjak/facetimehd](https://github.com/patjak/facetimehd) (использована последовательность инициализации оборудования) и адаптирован для ядра OpenBSD.
+[English](README.md) · [Происхождение кода](PROVENANCE.md) · [Состав патчей](REVIEW.md)
+
+Драйвер камеры **FaceTime HD** (Broadcom `14e4:1570`, BCM15700A2) для **OpenBSD 8.0-stable amd64**.
+
+Драйвер написан по мотивам проекта [patjak/facetimehd](https://github.com/patjak/facetimehd) и адаптирован для ядра OpenBSD. Из Linux использованы последовательности инициализации оборудования, протокол обмена с ISP и правила выбора калибровки сенсора. Спасибо Patrik Jakobsson, Sven Schnelle и [другим участникам](PROVENANCE.md) за исследование оборудования.
 
 ## Статус
 
-- Целевая платформа: **OpenBSD 8.0-stable amd64**
-- Целевое оборудование: **MacBookPro11,5** A1398 (Broadcom `14e4:1570`)
-- Драйвер использует проприетарную прошивку Apple, которая **не распространяется** в этом репозитории.
-- На другом оборудовании (MacBook) работа драйвера не проверялась, но вполне возможна.  
+- Целевая платформа — **OpenBSD 8.0-stable amd64**.
+- Проверенное оборудование — **MacBookPro11,5**, Retina 15″ A1398, Mid 2015, Broadcom `14e4:1570`.
+- Драйвер использует проприетарную прошивку Apple. Прошивка и калибровки **не распространяются** в этом репозитории.
+- На других MacBook работа возможна, но пока не проверялась.
+
+**Экспериментальное ядро.** Восемь патчей воспроизводят профиль A1398. Помимо камеры они изменяют общие механизмы video(4) и UVM, диагностические sysctl, клавиатуру, ACPI, сон и системные часы. Часть изменений нужна для воспроизведения условий теста. Перед установкой изучите [состав патчей](REVIEW.md) и подготовьте рабочий вариант загрузки и носитель восстановления.
 
 ## Требования
 
-- Установленная OpenBSD 8.0-stable (amd64) с исходниками ядра.
-- Компилятор и утилиты сборки (`base` + `comp` наборы).
-- Утилиты для извлечения прошивки: `curl`, `xz`, `cpio`, `gzip` (доступны в базовой системе или через пакеты).
-- Права `root` для загрузки модуля ядра.
+- Установленная OpenBSD 8.0-stable amd64, комплект компилятора `comp80.tgz` и исходники ядра. Сборщик принимает оригинальный архив OpenBSD 8.0 `sys.tar.gz`. Патч 01 восстанавливает зафиксированные версии файлов stable. Локальное дерево /usr/src не используется.
+- Штатные sh, ftp, signify, tar, patch, sha256, cmp, config, make, cc, nm, awk, grep, df и install. Для сборки ядра Git и Python не нужны. Извлечение прошивки может потребовать дополнительных программ.
+- Минимум 2 300 000 КиБ свободного места на разделе сборки с разрешённым выполнением программ.
+- Сборка от обычного пользователя. Для установки файлов в системные каталоги, управления записью, диагностических тестов и выключения нужны права через doas. Для браузера проверьте доступ пользователя к /dev/video0.
 
-## Установка
+## 1. Установка прошивки до сборки
 
-## 1. Создание рабочего каталога
+Скачайте и извлеките проприетарные файлы Apple по инструкции [foxlib/install_firmware](https://github.com/foxlib/install_firmware).
 
-```sh
-mkdir -p MyFirmware
-cd MyFirmware
-```
+В `/etc/firmware/facetimehd/` должны находиться `firmware.bin` версии 1.43.0 (1 425 412 байт) и 11 калибровочных файлов. Сенсор `0001/9770` на MacBookPro11,5 использует `1871_01XX.dat` (19 040 байт). [Проверка](check-firmware.sh) содержит полный список, размеры и SHA256. Прошивка загружается во время работы драйвера.
 
-## 2. Установка необходимых утилит
+Выполняйте команды из корня распакованного репозитория. При ошибке остановитесь.
 
 ```sh
-doas pkg_add curl xz gcpio
+sh verify.sh
+sh check-firmware.sh
+df -h "$HOME" /tmp /
 ```
 
-`curl` — для скачивания диапазона байт из DMG.
-`xz` — даёт `xzcat` для распаковки xz-потока.
-`gcpio` — GNU cpio (в OpenBSD ставится с префиксом `g`), понимает `--format odc` и умеет извлекать файл из неполного cpio-архива`.
+Ожидаются `PASS package checksums` и `PASS: ISP firmware and 11 calibration files`. Для предварительной проверки локальной копии можно передать путь к каталогу в `sh check-firmware.sh`. Сборщик проверяет системный каталог. Контрольные суммы комплекта не подписаны.
 
-## 3. Загрузка драйвера из DMG 
+## 2. Получение исходников
 
 ```sh
-curl -k -s -S -L -f --retry 3 --retry-delay 2 --http1.1 -N \
-  -r 204909802-207733123 \
-  'https://updates.cdn-apple.com/2019/cert/041-88431-20191011-e7ee7d98-2878-4cd9-bc0a-d98b3a1e24b1/OSXUpd10.11.5.dmg' \
-  | xzcat -q 2>/dev/null \
-  | gcpio --format odc -i -d './System/Library/Extensions/AppleCameraInterface.kext/Contents/MacOS/AppleCameraInterface'
+sh fetch-sys.sh
 ```
 
-Сообщение `xzcat: Unexpected end of input` подавлено через `2>/dev/null` — это ожидаемо, потому что диапазон байт обрезает xz-поток в конце, но `gcpio` успевает извлечь файл.
+Скрипт загружает из [каталога OpenBSD 8.0](https://cdn.openbsd.org/pub/OpenBSD/8.0/) файлы sys.tar.gz и SHA256.sig, проверяет подпись установленным ключом openbsd-80-base.pub и выводит путь после `Verified`.
 
-## 4. Проверка, что драйвер извлечён
+Ожидаемый SHA256 архива — `964b1aed7839b86f4e010a0fdd03dcd409e6f569e69fe85f95e5fceb740c2aaf`.
+
+## 3. Сборка без doas
+
+Замените пример пути фактическим путём к архиву.
 
 ```sh
-ls -l System/Library/Extensions/AppleCameraInterface.kext/Contents/MacOS/AppleCameraInterface
+archive="$HOME/fthd-source.XXXXXXXX/sys.tar.gz"
+sh build.sh "$archive"
 ```
 
-Файл должен существовать и иметь размер около 800 КБ.
+Скрипт создаст отдельный каталог в HOME, распакует исходники, применит патчи 01–08, сверит хеши и сравнит результат патча 08 с [facetimehd.c](facetimehd.c). Затем соберёт тесты и ядро из конфигурации `S206LAT75FNSTABLE.MP` с помощью config и make -j2. Вручную накладывать патчи не нужно. Сохраните путь из строки `Work` и SHA256 собранного ядра.
 
-## 5. Перенос драйвера в текущий каталог
+В этом варианте используйте путь из строки `Saved kernel and tests` в HOME. Сборщик не устанавливает ядро.
+
+## 4. Установка отдельного ядра
+
+Подставьте свой каталог сборки или сохранённой копии. Проверьте свободное место на / и прочтите [скрипт установки](install-kernel.sh).
 
 ```sh
-mv System/Library/Extensions/AppleCameraInterface.kext/Contents/MacOS/AppleCameraInterface .
-rm -rf System
+work="$HOME/fthd-reads3.XXXXXXXX"
+sh install-kernel.sh "$work"
 ```
 
-## 6. Проверка хеша драйвера
+Скрипт устанавливает `/bsd.fthd-reads3`, отказывается заменять существующий файл и сравнивает копию с оригиналом. Сверьте SHA256 с выводом сборки. Сохраните работу и выключите компьютер командой `doas shutdown -hp now`.
+
+Включите MacBook. В приглашении загрузчика `boot>` введите
+
+```text
+boot /bsd.fthd-reads3
+```
+
+## 5. Проверка после загрузки
 
 ```sh
-sha256 -r AppleCameraInterface
+sysctl kern.version
+dmesg | grep -E 'facetimehd|video[0-9]+ at'
+sysctl kern.video.record
 ```
 
-Ожидается:
+Проверьте имя `FTHD38READS3`, каталог сборки и строки `facetimehd0`, `video0 at facetimehd0`. Если video0 принадлежит другому устройству, остановитесь.
 
-```
-f56e68a880b65767335071531a1c75f3cfd4958adc6d871adf8dbf3b788e8ee1 AppleCameraInterface
-```
+В OpenBSD по умолчанию камера отключена. Для временного разрешения камеры выполните `doas sysctl kern.video.record=1`. Это системная настройка. После теста восстановите предыдущее значение, например `doas sysctl kern.video.record=0`, если до теста был ноль.
 
-## 7. Извлечение прошивки из драйвера
+## Откат и обновления
 
-Смещение прошивки внутри драйвера — `81920`, размер — `603715` байт, внутри gzip.
+При следующей загрузке введите `boot /bsd` либо выберите ранее проверенное ядро. Установщик сохраняет /bsd и /etc/boot.conf без изменений.
 
-```sh
-dd if=AppleCameraInterface of=firmware.bin.tmp bs=1 skip=81920 count=603715
-zcat firmware.bin.tmp > firmware.bin
-rm -f firmware.bin.tmp
-```
-
-## 8. Проверка хеша прошивки
-
-```sh
-sha256 -r firmware.bin
-```
-
-Ожидается:
-
-```
-e3e6034a67dfdaa27672dd547698bbc5b33f47f1fc7f5572a2fb68ea09d32d3d firmware.bin
-```
-
-## 9. Установка прошивки в `/etc/firmware/facetimehd/`
-
-```sh
-doas mkdir -p /etc/firmware/facetimehd
-doas install -m 644 firmware.bin /etc/firmware/facetimehd/firmware.bin
-```
-
-## 10. Проверка результата
-
-```sh
-ls -l /etc/firmware/facetimehd/firmware.bin
-```
-
-Готово: прошивка 1.43.0 лежит по пути `/etc/firmware/facetimehd/firmware.bin`.
-
-
-### 11. Сборка драйвера
-
-```sh
-# Клонируйте этот репозиторий
-git clone https://github.com/<ВАШ_АККАУНТ>/facetimehd-openbsd.git
-cd facetimehd-openbsd
-
-# Соберите модуль ядра
-make
-```
-
-Если сборка прошла успешно, в текущем каталоге появится файл модуля (например, `facetimehd.o` или `facetimehd.kmod` — в зависимости от структуры вашего Makefile).
-
-### 12. Загрузка модуля
-
-```sh
-# Загрузите модуль в ядро
-doas modload ./facetimehd.o   # или ./facetimehd.kmod
-
-# Проверьте, что модуль загружен
-modstat | grep facetimehd
-
-# Посмотрите системный лог на предмет ошибок
-dmesg | tail -20
-```
-
-Если драйвер загрузился корректно, камера должна определиться как устройство видео.
-
-### 13. Автозагрузка (опционально)
-
-Чтобы модуль загружался автоматически при старте системы, добавьте его в `/etc/rc.conf.local` или используйте `modload` в локальном скрипте автозагрузки. Точный способ зависит от вашей конфигурации.
-
-## Устранение неполадок
-
-- **`modload: file not found`** — убедитесь, что модуль собран и путь к нему указан верно.
-- **`dmesg` показывает ошибку прошивки** — проверьте, что файлы прошивки лежат в `/usr/lib/firmware/facetimehd/` и имеют правильные права доступа.
-- **Камера не появляется** — проверьте `dmesg` на предмет сообщений о PCIe-устройстве `14e4:1570`. Возможно, требуется дополнительная настройка ACPI или отключение конфликтующих устройств.
+После syspatch или обновления системы загрузите обновлённое штатное ядро. Отдельное ядро не получает исправления автоматически. Повторная сборка из того же архива с теми же патчами воспроизведёт старую базу. Перед дальнейшим использованием проверьте изменения stable.
 
 ## Лицензия
 
-Код драйвера распространяется под лицензией **ISC** (текст см. в файле `LICENSE`).
-
-Прошивка Apple является проприетарной и не входит в этот репозиторий.
-
-## Благодарности
-
-- [Patrik Jakobsson](https://github.com/patjak) и участники проекта `facetimehd` за reverse-engineering и документацию.
-```
-
-## 🛠 Пошаговая инструкция (аналог «Get Started» у patjak)
-
-Ниже — последовательность шагов, аналогичная той, что приведена на странице [Get Started](https://github.com/patjak/facetimehd/wiki/Get-Started), но с учётом особенностей OpenBSD.
-
-### Шаг 1. Извлечение прошивки
-
-```sh
-git clone https://github.com/patjak/facetimehd-firmware.git
-cd facetimehd-firmware
-make
-doas make install
-```
-
-Убедитесь, что файлы появились в `/usr/lib/firmware/facetimehd/`:
-
-```sh
-ls -l /usr/lib/firmware/facetimehd/
-```
-
-### Шаг 2. Сборка драйвера
-
-```sh
-git clone https://github.com/foxlib/facetimehd-openbsd.git
-cd facetimehd-openbsd
-make
-```
-
-### Шаг 3. Загрузка модуля
-
-```sh
-doas modload ./facetimehd.o   # или ./facetimehd.kmod
-modstat | grep facetimehd
-dmesg | tail -20
-```
-
-### Шаг 4. Проверка
-
-Устройство видео должно появиться в `/dev/`. Проверьте:
-
-```sh
-ls /dev/video*
-```
-
-Если камера поддерживается, можно протестировать захват видео через `ffmpeg` или `mpv`.
-
----
-
-## 💡 Примечания для OpenBSD
-
-
+Драйвер и оригинальные дополнения проекта распространяются под [GPL-2.0-only](LICENSE). Исходные материалы OpenBSD сохраняют свои лицензии. Подробности в [NOTICES.md](NOTICES.md). Готовые ядра и бинарные файлы Apple в репозиторий не входят.
