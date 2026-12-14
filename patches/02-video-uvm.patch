@@ -1,0 +1,799 @@
+--- a/sys/dev/video.c
++++ b/sys/dev/video.c
+@@ -53,6 +53,7 @@
+ 	struct device		 dev;
+ 	void			*hw_hdl;	/* hardware driver handle */
+ 	struct device		*sc_dev;	/* hardware device struct */
++	int (*g_selection)(void *, struct v4l2_selection *);
+ 	const struct video_hw_if *hw_if;	/* hardware interface */
+ 	char			 sc_dying;	/* device detached */
+ 	struct process		*sc_owner;	/* owner process */
+@@ -68,6 +69,12 @@
+ #define		VIDMODE_MMAP	1
+ #define		VIDMODE_READ	2
+ 	int			 sc_frames_ready;	/* [m] */
++	size_t			 sc_read121_bytes; /* [m] queued native read bytes */
++	int			 sc_read121_eof, sc_read121_error; /* [m] */
++
++	size_t			 sc_mmap150_bytes; /* [m] absolute DONE bytes */
++	int			 sc_mmap150_mode; /* [m] dqbuf_frame MMAP routing */
++	int			 sc_mmap154_eof, sc_mmap154_error; /* [m] */
+ 
+ 	struct klist		 sc_rklist;		/* [m] read selector */
+ };
+@@ -109,6 +116,7 @@
+ 	struct video_attach_args *sa = aux;
+ 
+ 	printf("\n");
++	sc->g_selection = NULL;
+ 	sc->hw_if = sa->hwif;
+ 	sc->hw_hdl = sa->hdl;
+ 	sc->sc_dev = parent;
+@@ -151,6 +159,13 @@
+ 
+ 	sc->sc_vidmode = VIDMODE_NONE;
+ 	sc->sc_frames_ready = 0;
++	mtx_enter(&sc->sc_mtx);
++	sc->sc_mmap150_bytes = 0;
++	sc->sc_mmap154_eof = sc->sc_mmap154_error = 0;
++	sc->sc_mmap150_mode = 0;
++	sc->sc_read121_bytes = 0;
++	sc->sc_read121_eof = sc->sc_read121_error = 0;
++	mtx_leave(&sc->sc_mtx);
+ 
+ 	if (sc->hw_if->open != NULL) {
+ 		error = sc->hw_if->open(sc->hw_hdl, flags, &sc->sc_fsize,
+@@ -194,6 +209,22 @@
+ 	return (error);
+ }
+ 
++/* Sample privacy policy after the hardware callback has waited for a frame. */
++static int
++video_read_record(void)
++{
++	return (atomic_load_int(&video_record_enable));
++}
++
++/* Process-context admission check before copying into existing MMAP pages.
++ * Callers hold BKL and must not sleep between this check and the copy. */
++int
++video_record_enabled(void)
++{
++	KERNEL_ASSERT_LOCKED();
++	return (video_read_record());
++}
++
+ int
+ videoread(dev_t dev, struct uio *uio, int ioflag)
+ {
+@@ -221,6 +252,13 @@
+ 	if ((error = video_claim(sc, curproc->p_p)))
+ 		goto done;
+ 
++	/* Optional queued read; keep ownership and privacy policy in MI. */
++	if (sc->hw_if->read_frame != NULL) {
++		error = sc->hw_if->read_frame(sc->hw_hdl, uio, ioflag,
++		    video_read_record);
++		goto done;
++	}
++
+ 	/* start the stream if not already started */
+ 	if (sc->sc_vidmode == VIDMODE_NONE && sc->hw_if->start_read) {
+  		error = sc->hw_if->start_read(sc->hw_hdl);
+@@ -287,6 +325,17 @@
+ 
+ 	error = EOPNOTSUPP;
+ 	switch (cmd) {
++	case FIONBIO:
++		/* File flags carry nonblocking mode into dqbuf_wait. */
++		error = sc->hw_if->dqbuf_wait ? 0 : ENOTTY;
++		break;
++	case FIOASYNC:
++		/* F_SETFL also sends FIOASYNC(0); SIGIO is unsupported. */
++		if (sc->hw_if->dqbuf_wait)
++			error = *(int *)data ? EOPNOTSUPP : 0;
++		else
++			error = ENOTTY;
++		break;
+ 	case VIDIOC_G_CTRL:
+ 		if (sc->hw_if->g_ctrl)
+ 			error = (sc->hw_if->g_ctrl)(sc->hw_hdl,
+@@ -312,6 +361,12 @@
+ 	 */
+ 	error = EOPNOTSUPP;
+ 	switch (cmd) {
++	case VIDIOC_G_SELECTION:
++		if (sc->g_selection == NULL)
++			error = ENOTTY;
++		else
++			error = sc->g_selection(sc->hw_hdl, (struct v4l2_selection *)data);
++		break;
+ 	case VIDIOC_QUERYCAP:
+ 		if (sc->hw_if->querycap)
+ 			error = (sc->hw_if->querycap)(sc->hw_hdl,
+@@ -385,34 +440,45 @@
+ 			    (struct v4l2_buffer *)data);
+ 		break;
+ 	case VIDIOC_DQBUF:
+-		if (!sc->hw_if->dqbuf)
++		if (sc->hw_if->dqbuf == NULL && sc->hw_if->dqbuf_frame == NULL &&
++		    sc->hw_if->dqbuf_wait == NULL)
+ 			break;
+-		/* should have called mmap() before now */
+ 		if (sc->sc_vidmode != VIDMODE_MMAP) {
+ 			error = EINVAL;
+ 			break;
+ 		}
+-		error = (sc->hw_if->dqbuf)(sc->hw_hdl,
+-		    (struct v4l2_buffer *)data);
+-		if (error)
++		if (sc->hw_if->dqbuf_wait != NULL) {
++			error = sc->hw_if->dqbuf_wait(sc->hw_hdl, vb, flags,
++			    video_read_record);
++		} else if (sc->hw_if->dqbuf_frame != NULL) {
++			/* Hardware callback owns the buffer VA and privacy policy. */
++			error = sc->hw_if->dqbuf_frame(sc->hw_hdl, vb,
++			    video_read_record);
++		} else {
++			error = sc->hw_if->dqbuf(sc->hw_hdl, vb);
++			if (error == 0 && !atomic_load_int(&video_record_enable))
++				bzero(sc->sc_fbuffer_mmap + vb->m.offset, vb->length);
++		}
++		/* Failed dequeue must not blank untrusted offsets or consume readiness. */
++		if (error != 0)
+ 			break;
+-		if (!atomic_load_int(&video_record_enable))
+-			bzero(sc->sc_fbuffer_mmap + vb->m.offset, vb->length);
+ 		mtx_enter(&sc->sc_mtx);
+-		sc->sc_frames_ready--;
++		if (sc->sc_frames_ready > 0)
++			sc->sc_frames_ready--;
+ 		mtx_leave(&sc->sc_mtx);
+ 		break;
+ 	case VIDIOC_STREAMON:
+ 		if (sc->hw_if->streamon)
+ 			error = (sc->hw_if->streamon)(sc->hw_hdl,
+-			    (int)*data);
++			    *(int *)data);
+ 		break;
+ 	case VIDIOC_STREAMOFF:
+ 		if (sc->hw_if->streamoff)
+ 			error = (sc->hw_if->streamoff)(sc->hw_hdl,
+-			    (int)*data);
+-		if (!error) {
+-			/* Release device ownership and streaming buffers. */
++			    *(int *)data);
++		if (!error && sc->hw_if->dqbuf_frame == NULL) {
++			/* Legacy drivers release ownership and streaming buffers.
++			 * Queued-frame drivers complete STOP and retain their MMAP pool. */
+ 			error = video_stop(sc);
+ 		}
+ 		break;
+@@ -435,6 +501,45 @@
+ 	return (error);
+ }
+ 
++static void
++video_set_mmap_mode(struct video_softc *sc)
++{
++	mtx_enter(&sc->sc_mtx);
++	sc->sc_vidmode = VIDMODE_MMAP;
++	if (sc->hw_if->dqbuf_frame != NULL && !sc->sc_mmap150_mode) {
++		sc->sc_mmap150_mode = 1;
++		sc->sc_mmap154_eof = sc->sc_mmap154_error = 0;
++		sc->sc_mmap150_bytes = 0;
++		knote_locked(&sc->sc_rklist, 0);
++	}
++	mtx_leave(&sc->sc_mtx);
++}
++
++/* A handled request with a NULL result is an authoritative denial. */
++int
++video_mmap_object(dev_t dev, off_t off, vsize_t size, int prot,
++    struct uvm_object **objp)
++{
++	struct video_softc *sc;
++	int handled = 1;
++
++	KERNEL_ASSERT_LOCKED();
++	*objp = NULL;
++	sc = (struct video_softc *)device_lookup(&video_cd, VIDEOUNIT(dev));
++	if (sc == NULL)
++		return 1;
++	if (sc->hw_if->mmap_object == NULL)
++		handled = 0;
++	else if (!sc->sc_dying && sc->sc_open && off >= 0 && size != 0 &&
++	    sc->hw_if->dqbuf_frame != NULL) {
++		*objp = sc->hw_if->mmap_object(sc->hw_hdl, dev, off, size, prot);
++		if (*objp != NULL)
++			video_set_mmap_mode(sc);
++	}
++	device_unref(&sc->dev);
++	return handled;
++}
++
+ paddr_t
+ videommap(dev_t dev, off_t off, int prot)
+ {
+@@ -462,7 +567,7 @@
+ 		goto err;
+ 	if (pmap_extract(pmap_kernel(), (vaddr_t)p, &pa) == FALSE)
+ 		panic("videommap: invalid page");
+-	sc->sc_vidmode = VIDMODE_MMAP;
++	video_set_mmap_mode(sc);
+ 
+ 	/* store frame buffer base address for later blanking */
+ 	sc->sc_fbuffer_mmap = p - off;
+@@ -492,6 +597,28 @@
+ 	}
+ }
+ 
++#ifdef FTHD_VM158
++/* Called only by the generic device pager's fault path,not udv_attach.
++ * Thus a new mmap admission still rejects offsets of a retired session. */
++paddr_t
++videofault158(dev_t dev,off_t off,int prot)
++{
++ struct video_softc *sc;caddr_t p;paddr_t pa;
++ KERNEL_ASSERT_LOCKED();
++ sc=(struct video_softc *)device_lookup(&video_cd,VIDEOUNIT(dev));
++ if(sc==NULL)return (-1);
++ if(sc->sc_dying){device_unref(&sc->dev);return (-1);}
++ if(sc->hw_if->mappage_retired158!=NULL){
++  p=sc->hw_if->mappage_retired158(sc->hw_hdl,off,prot);
++  if(p!=NULL){
++   if(pmap_extract(pmap_kernel(),(vaddr_t)p,&pa)==FALSE)panic("videofault158:invalid retired page");
++   device_unref(&sc->dev);return pa;
++  }
++ }
++ device_unref(&sc->dev);
++ return videommap(dev,off,prot);
++}
++#endif
+ void
+ filt_videodetach(struct knote *kn)
+ {
+@@ -505,6 +632,26 @@
+ {
+ 	struct video_softc *sc = kn->kn_hook;
+ 
++	/* Caller holds sc_mtx. Only inspect the MI snapshot: no BKL here. */
++	if (sc->sc_mmap150_mode) {
++		kn->kn_data = sc->sc_mmap150_bytes;
++		kn->kn_fflags = sc->sc_mmap154_error;
++		if (sc->sc_mmap154_eof)
++			kn->kn_flags |= EV_EOF;
++		else
++			kn->kn_flags &= ~EV_EOF;
++		return (sc->sc_mmap150_bytes != 0 || sc->sc_mmap154_eof);
++	}
++	if (sc->hw_if->read_frame != NULL) {
++		kn->kn_data = sc->sc_read121_bytes;
++		kn->kn_fflags = sc->sc_read121_error;
++		if (sc->sc_read121_eof)
++			kn->kn_flags |= EV_EOF;
++		else
++			kn->kn_flags &= ~EV_EOF;
++		return (sc->sc_read121_bytes != 0 || sc->sc_read121_eof);
++	}
++
+ 	if (sc->sc_frames_ready > 0)
+ 		return (1);
+ 
+@@ -577,6 +724,29 @@
+ 	if ((error = video_claim(sc, curproc->p_p)))
+ 		goto done;
+ 
++	/* MMAP registration must not start native read/camera capture. */
++	if (sc->sc_vidmode == VIDMODE_MMAP && sc->hw_if->dqbuf_frame != NULL) {
++		klist_insert(&sc->sc_rklist, kn);
++		goto done;
++	}
++
++	/* Queued-read drivers own startup and publish readiness snapshots. */
++	if (sc->hw_if->read_frame != NULL) {
++		if (sc->sc_vidmode == VIDMODE_MMAP) {
++			error = EBUSY;
++			goto done;
++		}
++		if (sc->hw_if->start_read == NULL) {
++			error = EOPNOTSUPP;
++			goto done;
++		}
++		error = sc->hw_if->start_read(sc->hw_hdl);
++		if (error)
++			goto done;
++		klist_insert(&sc->sc_rklist, kn);
++		goto done;
++	}
++
+ 	/*
+ 	 * Start the stream in read() mode if not already started.  If
+ 	 * the user wanted mmap() mode, he should have called mmap()
+@@ -617,6 +787,78 @@
+ 	return (config_found_sm(dev, &arg, videoprint, video_submatch));
+ }
+ 
++/* Register the optional geometry query on the newly attached video child. */
++struct device *
++video_attach_mi_selection(const struct video_hw_if *hw, void *hdl,
++    struct device *parent, int (*query)(void *, struct v4l2_selection *))
++{
++	struct device *child = video_attach_mi(hw, hdl, parent);
++	if (child != NULL)
++		((struct video_softc *)child)->g_selection = query;
++	return child;
++}
++
++/* Called under BKL by a queued-read producer. Cache under the MI mutex;
++ * MPSAFE filter callbacks never enter the hardware driver or acquire BKL.
++ * Readiness is a level, not a count of notifications or consumed frames. */
++void
++video_read_ready(struct device *dev, size_t bytes, int eof, int error)
++{
++	struct video_softc *sc = (struct video_softc *)dev;
++
++	KERNEL_ASSERT_LOCKED();
++	mtx_enter(&sc->sc_mtx);
++	if (sc->sc_open && sc->hw_if->read_frame != NULL &&
++	    (sc->sc_read121_bytes != bytes || sc->sc_read121_eof != eof ||
++	    sc->sc_read121_error != error)) {
++		sc->sc_read121_bytes = bytes;
++		sc->sc_read121_eof = eof;
++		sc->sc_read121_error = error;
++		knote_locked(&sc->sc_rklist, 0);
++	}
++	mtx_leave(&sc->sc_mtx);
++}
++
++/* Process-context producer publishes an absolute value under BKL.
++ * Duplicate notifications are suppressed. Read and legacy modes are ignored. */
++void
++video_mmap_ready(struct device *dev, size_t bytes)
++{
++	struct video_softc *sc = (struct video_softc *)dev;
++
++	KERNEL_ASSERT_LOCKED();
++	mtx_enter(&sc->sc_mtx);
++	if (sc->sc_open && sc->sc_mmap150_mode && sc->hw_if->dqbuf_frame != NULL &&
++	    sc->sc_mmap150_bytes != bytes) {
++		sc->sc_mmap150_bytes = bytes;
++		knote_locked(&sc->sc_rklist, 0);
++	}
++	mtx_leave(&sc->sc_mtx);
++}
++
++/* BKL producer -> MI mutex. Error is diagnostic EVFILT_READ fflags,
++ * following video_read_ready; it is not an EV_ERROR registration failure.
++ * Only already-selected MMAP mode is updated; no hardware callback here. */
++void
++video_mmap_state(struct device *dev, size_t bytes, int eof, int error)
++{
++	struct video_softc *sc = (struct video_softc *)dev;
++
++	KERNEL_ASSERT_LOCKED();
++	if (error)
++		eof = 1;
++	mtx_enter(&sc->sc_mtx);
++	if (sc->sc_open && sc->sc_mmap150_mode && sc->hw_if->dqbuf_wait != NULL &&
++	    (sc->sc_mmap150_bytes != bytes || sc->sc_mmap154_eof != eof ||
++	    sc->sc_mmap154_error != error)) {
++		sc->sc_mmap150_bytes = bytes;
++		sc->sc_mmap154_eof = eof;
++		sc->sc_mmap154_error = error;
++		knote_locked(&sc->sc_rklist, 0);
++	}
++	mtx_leave(&sc->sc_mtx);
++}
++
+ void
+ video_intr(void *addr)
+ {
+@@ -647,6 +889,11 @@
+ 	sc->sc_vidmode = VIDMODE_NONE;
+ 	mtx_enter(&sc->sc_mtx);
+ 	sc->sc_frames_ready = 0;
++	sc->sc_mmap150_bytes = 0;
++	sc->sc_mmap154_eof = sc->sc_mmap154_error = 0;
++	sc->sc_mmap150_mode = 0;
++	sc->sc_read121_bytes = 0;
++	sc->sc_read121_eof = sc->sc_read121_error = 0;
+ 	mtx_leave(&sc->sc_mtx);
+ 	sc->sc_owner = NULL;
+ 
+--- a/sys/dev/video_if.h
++++ b/sys/dev/video_if.h
+@@ -25,6 +25,8 @@
+ 
+ #define VIDEOUNIT(x)	(minor(x))
+ 
++struct uio;
++struct uvm_object;
+ struct video_hw_if {
+ 	/* open hardware */
+ 	int	(*open)(void *, int, int *, uint8_t *, void (*)(void *),
+@@ -60,6 +62,31 @@
+ 	/* other functions */
+ 	int	(*get_bufsize)(void *);
+ 	int	(*start_read)(void *);
++
++	/* Optional process-context read. record() must be checked after waiting.
++	 * Hardware callback owns wait, per-read snapshot and EOF/error handling.
++	 * NULL preserves the original shared-buffer path. */
++	int	(*read_frame)(void *, struct uio *, int, int (*)(void));
++
++	/* Optional MMAP dequeue. Owns bounded buffer access and privacy blanking:
++	 * sample record() after waiting,before returning ownership. Errors must not
++	 * consume a buffer. MI never derives a pointer from offset for this path.
++	 * With this callback,successful streamoff must finish stop/drain and reset
++	 * queues itself; MI preserves the open device,ownership and MMAP pool. */
++	int	(*dqbuf_frame)(void *, struct v4l2_buffer *, int (*)(void));
++	/* Optional blocking dequeue,paired with dqbuf_frame. flags are the
++	 * file flags(FNONBLOCK). Wait interruption/stop must not consume a buffer. */
++	int	(*dqbuf_wait)(void *, struct v4l2_buffer *, int, int (*)(void));
++#ifdef FTHD_VM158
++	/* Optional immutable retired-page resolver; no current-session effects. */
++	caddr_t	(*mappage_retired158)(void *, off_t, int);
++#endif
++	/*
++	 * Optional capture-buffer pager. Called with the kernel lock held.
++	 * Validate the entire range and protections. Return one owned reference
++	 * or NULL to reject this mapping. Requires driver-owned DQBUF blanking.
++	 */
++	struct uvm_object *(*mmap_object)(void *, dev_t, off_t, vsize_t, int);
+ };
+ 
+ struct video_attach_args {
+@@ -67,8 +94,26 @@
+         void	*hdl;
+ };
+ 
++/* Optional queued-read producer notification; caller holds BKL. */
++void video_read_ready(struct device *, size_t, int, int);
++
++/* Absolute MMAP DONE bytes for dqbuf_frame drivers;caller holds BKL.
++ * Publish after every completion/dequeue/reset;filter only reads this cache. */
++void video_mmap_ready(struct device *, size_t);
++
++/* Optional dqbuf_wait MMAP status, BKL -> MI mutex. EOF/error are levels. */
++void video_mmap_state(struct device *, size_t, int, int);
++
++/* Privacy admission for process-context MMAP producers; BKL, no wait. */
++int video_record_enabled(void);
++
+ struct device  *video_attach_mi(const struct video_hw_if *, void *,
+ 	    struct device *);
++
++struct v4l2_selection;
++struct device *video_attach_mi_selection(const struct video_hw_if *, void *,
++	    struct device *, int (*)(void *, struct v4l2_selection *));
++
+ void	video_mmap_revoke(caddr_t, size_t);
+ 
+ #endif /* _SYS_DEV_VIDEO_IF_H */
+--- a/sys/sys/conf.h
++++ b/sys/sys/conf.h
+@@ -547,6 +547,8 @@
+ cdev_decl(midi);
+ cdev_decl(radio);
+ cdev_decl(video);
++struct uvm_object;
++int video_mmap_object(dev_t, off_t, vsize_t, int, struct uvm_object **);
+ cdev_decl(cn);
+ 
+ bdev_decl(sw);
+--- a/sys/uvm/uvm_device.c
++++ b/sys/uvm/uvm_device.c
+@@ -42,6 +42,187 @@
+ #include <uvm/uvm_device.h>
+ 
+ #include "drm.h"
++#include "video.h"
++
++/* STAGE156 passive video device-pager journal. Enabled only in the test
++ * configuration. No pager/driver callback,allocation or new lock on event paths.
++ * Slots never wrap/reuse. A full journal saturates at257 and is inconclusive.
++ * Readers see a slot only after producer barrier + commit; readers never dereference recorded object identity.
++ */
++#ifdef FTHD_VM156
++#include <sys/atomic.h>
++paddr_t videommap(dev_t, off_t, int);
++#define UDV156_CAP 256U
++#define UDV156_WORDS (8U+8U*UDV156_CAP)
++struct udv_event156 { uint32_t words[8]; volatile unsigned int commit; };
++static struct udv_event156 udv_events156[UDV156_CAP];
++static volatile unsigned int udv_reserved156;
++void udv_video156_snapshot(uint32_t *);
++static void
++udv_video156_event(struct uvm_device *udv, unsigned int kind, unsigned int refs)
++{
++ unsigned int n,prev;struct udv_event156 *ev;uintptr_t key;
++ if(cdevsw[major(udv->u_device)].d_mmap!=videommap)return;
++ for(;;) {
++  prev=atomic_load_int(&udv_reserved156);
++  if(prev>=UDV156_CAP+1U)return;
++  if(atomic_cas_uint(&udv_reserved156,prev,prev+1U)==prev){n=prev+1U;break;}
++ }
++ if(n>UDV156_CAP)return;
++ ev=&udv_events156[n-1];key=(uintptr_t)udv;
++ ev->words[0]=n;ev->words[1]=kind;ev->words[2]=(uint32_t)udv->u_device;
++ ev->words[3]=refs;ev->words[4]=(uint32_t)key;
++ ev->words[5]=(uint32_t)((uint64_t)key>>32);ev->words[6]=ev->words[7]=0;
++ membar_producer();atomic_store_int(&ev->commit,n);
++}
++/* Destination is a private kernel heap snapshot,never a user pointer. */
++void
++udv_video156_snapshot(uint32_t *dst)
++{
++ unsigned int total,n,i,committed=0,holes=0;
++ memset(dst,0,UDV156_WORDS*sizeof(*dst));
++ total=atomic_load_int(&udv_reserved156);n=MIN(total,UDV156_CAP);
++ for(i=0;i<n;i++) {
++  if(atomic_load_int(&udv_events156[i].commit)!=i+1U){holes++;continue;}
++  membar_consumer();memcpy(dst+8U+8U*i,udv_events156[i].words,8U*sizeof(*dst));committed++;
++ }
++ dst[0]=1;dst[1]=UDV156_CAP;dst[2]=total;dst[3]=committed;
++ dst[4]=holes;dst[5]=total>UDV156_CAP;dst[6]=8;dst[7]=1;
++}
++#define UDV156_EVENT(d,k,r) udv_video156_event((d),(k),(r))
++#else
++#define UDV156_EVENT(d,k,r) ((void)0)
++#endif
++
++#ifdef FTHD_VM158
++paddr_t videofault158(dev_t,off_t,int);
++#endif
++
++/* STAGE157:coarse video-unit leases. The registry survives to shutdown;
++ * only tiny per-device records are retained. No driver callbacks occur here.
++ * A reclaim claim excludes new admissions until its caller releases the claim.
++ * Never hold this mutex over allocator/VM operations or driver code.
++ */
++#ifdef FTHD_VM157
++paddr_t videommap(dev_t, off_t, int);
++struct udv_lease157 {
++ dev_t dev;unsigned int admissions,objects,blocked,poison,claims;
++ LIST_ENTRY(udv_lease157) link;
++};
++static LIST_HEAD(,udv_lease157) udv_leases157=LIST_HEAD_INITIALIZER(udv_leases157);
++static struct mutex udv_lease157_lock=MUTEX_INITIALIZER(IPL_NONE);
++static unsigned int udv_lease157_poison;
++int udv_video157_reclaim_begin(unsigned int);
++void udv_video157_reclaim_end(unsigned int);
++void udv_video157_status(unsigned int,uint32_t *);
++static int
++udv_video157_isvideo(dev_t dev){return cdevsw[major(dev)].d_mmap==videommap;}
++static struct udv_lease157 *
++udv_video157_admit(dev_t dev)
++{
++ struct udv_lease157 *s,*candidate=NULL;int blocked;
++ for(;;){
++  mtx_enter(&udv_lease157_lock);blocked=udv_lease157_poison!=0;
++  LIST_FOREACH(s,&udv_leases157,link)
++   if(minor(s->dev)==minor(dev)&&(s->blocked||s->poison))blocked=1;
++  if(blocked){mtx_leave(&udv_lease157_lock);if(candidate)free(candidate,M_TEMP,sizeof(*candidate));return NULL;}
++  LIST_FOREACH(s,&udv_leases157,link)if(s->dev==dev)break;
++  if(s){
++   if(s->admissions==(unsigned int)-1){s->poison=1;mtx_leave(&udv_lease157_lock);if(candidate)free(candidate,M_TEMP,sizeof(*candidate));return NULL;}
++   s->admissions++;mtx_leave(&udv_lease157_lock);
++   if(candidate)free(candidate,M_TEMP,sizeof(*candidate));
++   return s;
++  }
++  if(candidate){candidate->dev=dev;candidate->admissions=1;LIST_INSERT_HEAD(&udv_leases157,candidate,link);mtx_leave(&udv_lease157_lock);return candidate;}
++  mtx_leave(&udv_lease157_lock);
++  candidate=malloc(sizeof(*candidate),M_TEMP,M_WAITOK);
++  if(!candidate)return NULL;
++  memset(candidate,0,sizeof(*candidate));
++ }
++}
++static void
++udv_video157_admit_end(struct udv_lease157 *s)
++{
++ mtx_enter(&udv_lease157_lock);
++ if(!s->admissions){s->poison=1;udv_lease157_poison=1;}else s->admissions--;
++ mtx_leave(&udv_lease157_lock);
++}
++static void
++udv_video157_object(dev_t dev,int add)
++{
++ struct udv_lease157 *s;
++ if(!udv_video157_isvideo(dev))return;
++ mtx_enter(&udv_lease157_lock);
++ LIST_FOREACH(s,&udv_leases157,link)if(s->dev==dev)break;
++ if(!s){udv_lease157_poison=1;}
++ else if(add){if(s->objects==(unsigned int)-1){s->poison=1;udv_lease157_poison=1;}else s->objects++;}
++ else if(!s->objects){s->poison=1;udv_lease157_poison=1;}
++ else s->objects--;
++ mtx_leave(&udv_lease157_lock);
++}
++/* Compatibility with the VM157 restart receipts while capture buffers
++ * acquire individual pagers. One persistent hold per mapped buffer. */
++int
++udv_video157_mapping_hold(dev_t dev)
++{
++	struct udv_lease157 *lease;
++
++	lease = udv_video157_admit(dev);
++	if (lease == NULL)
++		return EBUSY;
++	udv_video157_object(dev, 1);
++	udv_video157_admit_end(lease);
++	return 0;
++}
++
++void
++udv_video157_mapping_drop(dev_t dev)
++{
++	udv_video157_object(dev, 0);
++}
++
++/* Called by the driver only at an idle CPU-pool boundary. No VM lock is
++ * acquired. A blocked unit also rejects a not-yet-registered device alias. */
++int
++udv_video157_reclaim_begin(unsigned int unit)
++{
++ struct udv_lease157 *s,*owner=NULL;int busy=0;
++ mtx_enter(&udv_lease157_lock);
++ if(udv_lease157_poison){mtx_leave(&udv_lease157_lock);return EIO;}
++ LIST_FOREACH(s,&udv_leases157,link)if((unsigned int)minor(s->dev)==unit){
++  if(s->poison){mtx_leave(&udv_lease157_lock);return EIO;}
++  if(!owner)owner=s;
++  if(s->admissions||s->objects||s->blocked)busy=1;
++ }
++ if(!owner||busy){mtx_leave(&udv_lease157_lock);return owner?EBUSY:ENXIO;}
++ LIST_FOREACH(s,&udv_leases157,link)if((unsigned int)minor(s->dev)==unit)s->blocked=1;
++ if(owner->claims!=(unsigned int)-1)owner->claims++;
++ mtx_leave(&udv_lease157_lock);return 0;
++}
++void
++udv_video157_reclaim_end(unsigned int unit)
++{
++ struct udv_lease157 *s;unsigned int n=0;
++ mtx_enter(&udv_lease157_lock);
++ LIST_FOREACH(s,&udv_leases157,link)if((unsigned int)minor(s->dev)==unit){if(!s->blocked)udv_lease157_poison=1;s->blocked=0;n++;}
++ if(!n)udv_lease157_poison=1;
++ mtx_leave(&udv_lease157_lock);
++}
++void
++udv_video157_status(unsigned int unit,uint32_t *q)
++{
++ struct udv_lease157 *s;uint64_t admissions=0,objects=0,claims=0;
++ memset(q,0,8*sizeof(*q));q[0]=1;q[1]=unit;
++ mtx_enter(&udv_lease157_lock);q[6]=udv_lease157_poison;
++ LIST_FOREACH(s,&udv_leases157,link)if((unsigned int)minor(s->dev)==unit){q[2]++;admissions+=s->admissions;objects+=s->objects;claims+=s->claims;q[5]|=s->blocked;q[6]|=s->poison;}
++ if(admissions>(uint32_t)-1||objects>(uint32_t)-1||claims>(uint32_t)-1)q[6]=1;
++ q[3]=(uint32_t)admissions;q[4]=(uint32_t)objects;q[7]=(uint32_t)claims;
++ mtx_leave(&udv_lease157_lock);
++}
++#define UDV157_NEW(d) udv_video157_object((d)->u_device,1)
++#else
++#define UDV157_NEW(d) ((void)0)
++#endif
+ 
+ /*
+  * private global data structure
+@@ -88,8 +269,8 @@
+  *
+  * The last two arguments (off and size) are only used for access checking.
+  */
+-struct uvm_object *
+-udv_attach(dev_t device, vm_prot_t accessprot, voff_t off, vsize_t size)
++static struct uvm_object *
++udv_attach_inner157(dev_t device, vm_prot_t accessprot, voff_t off, vsize_t size)
+ {
+ 	struct uvm_device *udv, *lcv;
+ 	paddr_t (*mapfn)(dev_t, off_t, int);
+@@ -168,6 +349,7 @@
+ 			 */
+ 			rw_enter(lcv->u_obj.vmobjlock, RW_WRITE);
+ 			lcv->u_obj.uo_refs++;
++			UDV156_EVENT(lcv,2,lcv->u_obj.uo_refs);
+ 			rw_exit(lcv->u_obj.vmobjlock);
+ 
+ 			mtx_enter(&udv_lock);
+@@ -213,6 +395,8 @@
+ 		 */
+ 		udv->u_flags = 0;
+ 		udv->u_device = device;
++		UDV156_EVENT(udv,1,1);
++		UDV157_NEW(udv);
+ 		LIST_INSERT_HEAD(&udv_list, udv, u_list);
+ 		mtx_leave(&udv_lock);
+ 		return(&udv->u_obj);
+@@ -220,6 +404,35 @@
+ 	/*NOTREACHED*/
+ }
+ 	
++struct uvm_object *
++udv_attach(dev_t device,vm_prot_t accessprot,voff_t off,vsize_t size)
++{
++ struct uvm_object *obj;
++#ifdef FTHD_VM157
++ struct udv_lease157 *lease=NULL;
++#endif
++#if NVIDEO > 0
++	/* Object-backed buffers account references in their own pager. */
++	if (cdevsw[major(device)].d_mmap == videommap &&
++	    video_mmap_object(device, off, size, accessprot, &obj))
++		return obj;
++#endif
++#ifdef FTHD_VM157
++ if(udv_video157_isvideo(device)){
++  lease=udv_video157_admit(device);if(!lease)return NULL;
++ }
++#endif
++ obj=udv_attach_inner157(device,accessprot,off,size);
++#ifdef FTHD_VM157
++ if(lease){
++  /* A foreign pager for a video device is untracked:fail closed for reuse. */
++  if(obj&&obj->pgops!=&uvm_deviceops){mtx_enter(&udv_lease157_lock);lease->poison=1;udv_lease157_poison=1;mtx_leave(&udv_lease157_lock);}
++  udv_video157_admit_end(lease);
++ }
++#endif
++ return obj;
++}
++
+ /*
+  * udv_reference
+  *
+@@ -232,6 +445,7 @@
+ {
+ 	rw_enter(uobj->vmobjlock, RW_WRITE);
+ 	uobj->uo_refs++;
++	UDV156_EVENT((struct uvm_device *)uobj,3,uobj->uo_refs);
+ 	rw_exit(uobj->vmobjlock);
+ }
+ 
+@@ -244,6 +458,9 @@
+ udv_detach(struct uvm_object *uobj)
+ {
+ 	struct uvm_device *udv = (struct uvm_device *)uobj;
++#ifdef FTHD_VM157
++	dev_t video157_dev=udv->u_device;
++#endif
+ 
+ 	/*
+ 	 * loop until done
+@@ -252,6 +469,7 @@
+ 	rw_enter(uobj->vmobjlock, RW_WRITE);
+ 	if (uobj->uo_refs > 1) {
+ 		uobj->uo_refs--;
++		UDV156_EVENT(udv,4,uobj->uo_refs);
+ 		rw_exit(uobj->vmobjlock);
+ 		return;
+ 	}
+@@ -278,8 +496,12 @@
+ 	mtx_leave(&udv_lock);
+ 	rw_exit(uobj->vmobjlock);
+ 
++	UDV156_EVENT(udv,5,0);
+ 	uvm_obj_destroy(uobj);
+ 	free(udv, M_TEMP, sizeof(*udv));
++#ifdef FTHD_VM157
++	udv_video157_object(video157_dev,0);
++#endif
+ }
+ 
+ 
+@@ -339,6 +561,10 @@
+ 	 */
+ 	device = udv->u_device;
+ 	mapfn = cdevsw[major(device)].d_mmap;
++#ifdef FTHD_VM158
++	/* Admission keeps d_mmap;only existing object faults resolve retired pages. */
++	if(mapfn==videommap)mapfn=videofault158;
++#endif
+ 
+ 	/*
+ 	 * now we must determine the offset in udv to use and the VA to
+--- a/sys/uvm/uvm_device.h
++++ b/sys/uvm/uvm_device.h
+@@ -63,6 +63,8 @@
+  * prototypes
+  */
+ 
++int udv_video157_mapping_hold(dev_t);
++void udv_video157_mapping_drop(dev_t);
+ struct uvm_object *udv_attach(dev_t, vm_prot_t, voff_t, vsize_t);
+ struct uvm_object *udv_attach_drm(dev_t, vm_prot_t, voff_t, vsize_t);
+ 
