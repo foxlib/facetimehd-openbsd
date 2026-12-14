@@ -1,0 +1,60 @@
+--- a/sys/dev/usb/ukbd.c
++++ b/sys/dev/usb/ukbd.c
+@@ -215,6 +215,31 @@
+ 	return (UMATCH_IFACECLASS);
+ }
+ 
++static void
++ukbd_apple_wellspring9_munge(void *vsc, uint8_t *ibuf, u_int ilen)
++{
++	static const struct hidkbd_translation backlight_trans[] = {
++		{ 62, 236 },	/* F5 -> keyboard backlight down */
++		{ 63, 235 },	/* F6 -> keyboard backlight up */
++	};
++	struct hidkbd *kbd = vsc;
++	u_int i, offset = kbd->sc_keycodeloc.pos / 8;
++	uint8_t translated;
++
++	if (offset + kbd->sc_nkeycode > ilen)
++		return;
++	if (hid_get_data(ibuf, ilen, &kbd->sc_fn)) {
++		for (i = 0; i < kbd->sc_nkeycode; i++) {
++			translated = hidkbd_translate(backlight_trans,
++			    nitems(backlight_trans), ibuf[offset + i]);
++			if (translated != 0)
++				ibuf[offset + i] = translated;
++		}
++	}
++
++	hidkbd_apple_munge(vsc, ibuf, ilen);
++}
++
+ void
+ ukbd_attach(struct device *parent, struct device *self, void *aux)
+ {
+@@ -279,6 +304,9 @@
+ 				case USB_PRODUCT_APPLE_WELLSPRING4A_JIS:
+ 					kbd->sc_munge = hidkbd_apple_mba_munge;
+ 					break;
++				case USB_PRODUCT_APPLE_WELLSPRING9_JIS:
++					kbd->sc_munge = ukbd_apple_wellspring9_munge;
++					break;
+ 				default:
+ 					kbd->sc_munge = hidkbd_apple_munge;
+ 					break;
+--- a/sys/dev/wscons/wsmux.c
++++ b/sys/dev/wscons/wsmux.c
+@@ -796,6 +796,13 @@
+ 				ok = 1;
+ 		}
+ 	}
++#ifdef WSDISPLAY_COMPAT_RAWKBD
++	/* The display mode is replayed when a keyboard attaches. */
++	if (cmd == WSKBDIO_SETMODE && error == -1 && !ok &&
++	    TAILQ_EMPTY(&sc->sc_cld) &&
++	    (*(int *)data == WSKBD_RAW || *(int *)data == WSKBD_TRANSLATED))
++		error = 0;
++#endif
+ 	rw_exit_read(&sc->sc_lock);
+ 	if (ok)
+ 		error = 0;
