@@ -1,3 +1,35 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Switch only after a successful manual boot and hardware test.
+set -eu
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+unset CDPATH ENV
+fail() { echo "ERROR: $*" >&2; exit 1; }
+[ "$(uname -s)" = OpenBSD ] && [ "$(uname -r)" = 8.0 ] &&
+    [ "$(machine)" = amd64 ] || fail "Requires OpenBSD 8.0 amd64"
+[ "$#" -le 1 ] || fail "Usage: sh activate.sh [--restore]"
+case "${1:-}" in
+'')
+    mode=activate
+    work=$(cat "$HOME/MyDriver/last-build")
+    case "$work" in "$HOME"/MyDriver/build.????????) ;; *) fail "Unknown build path";; esac
+    sum=$(cat "$work/kernel.sha256")
+    [ "$(sha256 -q "$work/FTHD38READS3/bsd")" = "$sum" ] || fail "Build digest mismatch"
+    version=$(sysctl -n kern.version)
+    case "$version" in
+    *"(FTHD38READS3)"*":$work/FTHD38READS3") ;;
+    *) fail "Boot the newly built kernel first: boot /bsd.fthd-reads3";;
+    esac
+    echo "Will save /bsd as /bsd.old and make /bsd.fthd-reads3 the default."
+    ;;
+--restore)
+    mode=restore
+    sum=-
+    echo "Will restore the saved /bsd.old to /bsd."
+    ;;
+*) fail "Usage: sh activate.sh [--restore]";;
+esac
 doas /bin/sh -s -- "$mode" "$sum" <<'ROOT'
 set -eu
 umask 077

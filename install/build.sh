@@ -1,3 +1,163 @@
+#!/bin/ksh
+# SPDX-License-Identifier: GPL-2.0-only
+# Foxlib FaceTime HD READS3. Run as a normal user: /bin/ksh build.sh
+# Source tree: foxlib/facetimehd-openbsd at cac64eb (main).
+# Root: LICENSE PROVENANCE.md README.md README_RU.md REVIEW.md
+#       check-firmware.sh facetimehd.c install/readme patches/01..08
+# See FILES below for exact inputs. No Git checkout or old objects required.
+# System bootstrap: OpenBSD ksh, pax, doas, release key and network or
+# matching sets in ~/MyDriver/sets/. Review syspatches after restoring tools.
+set -eu
+umask 077
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+unset CDPATH ENV MAKEFLAGS MAKEOBJDIR MAKEOBJDIRPREFIX
+die() { echo "ERROR: $*" >&2; exit 1; }
+[ "$#" = 0 ] || die "Usage: /bin/ksh build.sh"
+[ "$(uname -s)" = OpenBSD ] && [ "$(uname -r)" = 8.0 ] &&
+    [ "$(machine)" = amd64 ] || die "Requires OpenBSD 8.0 amd64"
+[ "$(id -u)" != 0 ] || die "Run as a regular user, not with doas."
+case "$HOME" in /*) ;; *) die "HOME must be absolute";; esac
+case "$HOME" in *[!A-Za-z0-9_./-]*) die "Use a simple HOME path for config and make";; esac
+root=$HOME/MyDriver
+[ ! -L "$root" ] || die "Symlink at $root"
+mkdir -p "$root"
+[ "$(stat -f %u "$root")" = "$(id -u)" ] || die "Wrong owner: $root"
+work=$(mktemp -d "$root/build.XXXXXXXX")
+echo "Work: $work"
+cd "$work"
+key=/etc/signify/openbsd-80-base.pub
+[ -r "$key" ] || die "Missing trusted release key $key"
+url=https://cdn.openbsd.org/pub/OpenBSD/8.0
+rev=cac64ebd1f1980c7b682a53a976dd260f8c542f6
+raw=https://raw.githubusercontent.com/foxlib/facetimehd-openbsd/$rev
+dst=/bsd.fthd-reads3
+[ ! -e "$dst" ] && [ ! -L "$dst" ] || die "$dst already exists. Preserve or rename it before rebuilding."
+echo "Experimental A1398 profile: includes ACPI, timekeeping, input and VM changes."
+command -v doas >/dev/null || die "Requires doas for system installation."
+need='sh ftp signify tar patch sha256 cmp config make cc nm awk grep df install'
+missing() {
+    for t in $need; do command -v "$t" >/dev/null 2>&1 || echo "$t"; done
+}
+# Official sets only. If ftp is missing, supply the signed sets in
+# ~/MyDriver/sets/ or use an already installed HTTPS client.
+getset() {
+    if [ -f "$root/sets/$1" ]; then
+        cp "$root/sets/$1" "$1"
+    elif command -v ftp >/dev/null; then
+        ftp -o "$1" "$url/amd64/$1"
+    elif [ -x /usr/local/bin/curl ]; then
+        /usr/local/bin/curl -fSL -o "$1" "$url/amd64/$1"
+    else
+        die "No ftp or curl. Supply $url/amd64/SHA256.sig and $url/amd64/base80.tgz in $root/sets/"
+    fi
+}
+restore_set() {
+    command -v pax >/dev/null || die "Missing pax. Repair base80 using verified installation media."
+    echo "Restoring missing tools from $1. Existing tools are kept."
+    mkdir -p "$work/sets"
+    (
+      cd "$work/sets"
+      [ -f SHA256.sig ] || getset SHA256.sig
+      getset "$1"
+      doas /bin/ksh -s -- "$PWD" "$1" <<'ROOT'
+set -eu
+umask 077
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+case "$2" in
+base80.tgz) digest=ec4957f6fd81756412265a6d2f394268d61927c953ef0677a8a2b7dc1cd6afd2 ;;
+comp80.tgz) digest=96b7bc6fbc1343383e643601a9a6bb25753cd3207add4e9a124f27dd44565b8f ;;
+*) exit 1 ;;
+esac
+tmp=$(mktemp -d /var/tmp/fthd-sets.XXXXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+cp "$1/$2" "$2"
+cp "$1/SHA256.sig" SHA256.sig
+if command -v sha256 >/dev/null; then
+    actual=$(sha256 -q "$2")
+else
+    line=$(openssl dgst -sha256 "$2")
+    actual=${line##* }
+fi
+[ "$actual" = "$digest" ] || { echo "Wrong $2 digest" >&2; exit 1; }
+# If signify itself is absent, bootstrap it from the hash-pinned base set.
+verifier=signify
+if ! command -v signify >/dev/null; then
+    [ "$2" = base80.tgz ] || exit 1
+    # /var may be noexec. Use a root-only directory under /usr.
+    boot=$(mktemp -d /usr/fthd-signify.XXXXXXXX)
+    trap 'rm -rf "$tmp" "$boot"' EXIT
+    (cd "$boot" && pax -rzf "$tmp/$2" ./usr/bin/signify)
+    verifier=$boot/usr/bin/signify
+fi
+"$verifier" -C -p /etc/signify/openbsd-80-base.pub -x SHA256.sig "$2"
+if [ "$2" = comp80.tgz ]; then
+    # Complete toolchain, headers and libraries. Keep existing stable files.
+    (cd / && pax -r -k -pe -z -f "$tmp/$2")
+else
+    # Extract command directories into private staging to resolve hard links.
+    pax -rzf "$2" ./bin ./sbin ./usr/bin ./usr/sbin
+    for cmd in sh ftp signify tar patch sha256 cmp config make cc nm awk grep df install; do
+        command -v "$cmd" >/dev/null 2>&1 && continue
+        for dir in bin sbin usr/bin usr/sbin; do
+            src=$tmp/$dir/$cmd
+            [ -f "$src" ] || continue
+            target=/$dir/$cmd
+            [ ! -e "$target" ] && [ ! -L "$target" ] || exit 1
+            cp -L "$src" "$target"
+            chown root:bin "$target"
+            chmod 555 "$target"
+            echo "Restored $target"
+            break
+        done
+    done
+fi
+ROOT
+    )
+    hash -r
+    echo "Check installed syspatches after restoring release tools."
+}
+absent=$(missing)
+if [ -n "$absent" ]; then
+    echo "Missing tools: $absent"
+    base=no
+    for t in $absent; do case "$t" in cc|nm) ;; *) base=yes;; esac; done
+    if [ "$base" = yes ]; then restore_set base80.tgz; fi
+fi
+if [ -n "$(missing)" ] || [ ! -r /usr/include/stdio.h ]; then restore_set comp80.tgz; fi
+absent=$(missing)
+[ -z "$absent" ] || die "Still missing: $absent. Check base80/comp80 and syspatches."
+echo "PASS: required commands"
+space() {
+    avail=$(df -k "$1" | awk 'END {print $4}')
+    echo "$1 available $avail KiB, need $2 KiB"
+    [ "$avail" -ge "$2" ] || die "Insufficient space on $1"
+}
+space "$work" 2400000
+mkdir repo repo/patches src FTHD38READS3
+echo "GitHub source revision: $rev"
+printf '%s\n' "$rev" > revision
+while read -r expected path; do
+    ftp -o "repo/$path" "$raw/$path"
+    [ "$(sha256 -q "repo/$path")" = "$expected" ] || die "GitHub SHA256 mismatch: $path"
+done <<'FILES'
+4a0d8f1a87dabf9ebd5a14032f9da75855dfbd7f30509a6d4da431690bed2508 check-firmware.sh
+105e90c333341cfc5ced95218ed3d44550873d5204fc97856090fc9060eb2f52 facetimehd.c
+85a15428fbda6331c6064f529ba9c4582b7430770703116d0eb265beb441f3dc patches/01-release-to-reference.patch
+c92cbb2acf8bd7a293950ef5677d1efde795eb1526d995938805d34e16500333 patches/02-video-uvm.patch
+b5eadd829901d525754513a2142aea73a45c7eb6d2ca7d68b6af1949ed03cc38 patches/03-diagnostics.patch
+525a53af8496a0ec45f4312c578bca1d0af245caf345974e7edacbb660df56e1 patches/04-pci.patch
+ee64f9b454f9fce8e8d80aeaa4f207c23ee4b42e815d8d5a960dad688af015fe patches/05-a1398-input.patch
+2786416e919134c6a67f8a357402de1611e0723726d4011f64bfc970df3c6793 patches/06-a1398-power-time.patch
+325e6469dbb85d868d5f2cd2b1f3903f94b36cd553e35baae42017f6b09e999b patches/07-kernel-config.patch
+0f4addab5c6119bec1c0fbe8a5afc93ea761673282b2fbaf13c499dcefba4e49 patches/08-facetimehd.patch
+FILES
+echo "PASS: GitHub sources"
+sh repo/check-firmware.sh || die "Install Apple files first: https://github.com/foxlib/install_firmware"
+ftp -o SHA256.sig "$url/SHA256.sig"
+ftp -o sys.tar.gz "$url/sys.tar.gz"
 signify -C -p "$key" -x SHA256.sig sys.tar.gz
 [ "$(sha256 -q sys.tar.gz)" = 964b1aed7839b86f4e010a0fdd03dcd409e6f569e69fe85f95e5fceb740c2aaf ] || die "Unexpected sys.tar.gz"
 echo "Verified: $work/sys.tar.gz"
