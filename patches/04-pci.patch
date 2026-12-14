@@ -1,0 +1,16 @@
+--- /dev/null
++++ b/sys/dev/pci/facetimehd/files.facetimehd
+@@ -0,0 +1,4 @@
++# FaceTime HD native video attachment, STAGE119
++device facetimehd: video
++attach facetimehd at pci
++file dev/pci/facetimehd/facetimehd.c facetimehd
+--- a/sys/dev/pci/files.pci
++++ b/sys/dev/pci/files.pci
+@@ -904,3 +904,6 @@
+ 
+ include "dev/pci/files.agp"
+ include "dev/pci/drm/files.drm"
++
++# BCM1570 stage 1
++include "dev/pci/facetimehd/files.facetimehd"
