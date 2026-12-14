@@ -1,0 +1,1533 @@
+--- a/sys/arch/amd64/amd64/aesni.c
++++ b/sys/arch/amd64/amd64/aesni.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: aesni.c,v 1.54 2026/08/13 21:08:17 kettenis Exp $	*/
++/*	$OpenBSD: aesni.c,v 1.54.4.1 2026/10/19 01:44:43 bluhm Exp $	*/
+ /*-
+  * Copyright (c) 2003 Jason Wright
+  * Copyright (c) 2003, 2004 Theo de Raadt
+@@ -446,7 +446,7 @@
+ aesni_encdec(struct cryptop *crp, struct cryptodesc *crd,
+     struct cryptodesc *crda, struct aesni_session *ses)
+ {
+-	int aadlen, err, ivlen, iskip, oskip, rlen;
++	int aadlen, err, ivlen, iskip, oskip, rlen, buflen;
+ 	uint8_t iv[EALG_MAX_BLOCK_LEN];
+ 	uint8_t icb[AESCTR_BLOCKSIZE];
+ 	uint8_t tag[GMAC_DIGEST_LEN];
+@@ -455,19 +455,25 @@
+ 
+ 	aadlen = rlen = err = iskip = oskip = 0;
+ 
+-	if (crd->crd_len > ses->ses_buflen) {
++	if (crda) {
++		aadlen = crda->crd_len;
++		if (crda->crd_flags & CRD_F_ESN)
++			aadlen += 4;
++	}
++	buflen = MAX(crd->crd_len, aadlen);
++	if (buflen > ses->ses_buflen) {
+ 		if (buf != NULL) {
+ 			explicit_bzero(buf, ses->ses_buflen);
+ 			free(buf, M_DEVBUF, ses->ses_buflen);
+ 		}
+ 
+ 		ses->ses_buflen = 0;
+-		rlen = roundup(crd->crd_len, EALG_MAX_BLOCK_LEN);
+-		ses->ses_buf = buf = malloc(rlen, M_DEVBUF, M_NOWAIT |
++		buflen = roundup(buflen, EALG_MAX_BLOCK_LEN);
++		ses->ses_buf = buf = malloc(buflen, M_DEVBUF, M_NOWAIT |
+ 		    M_ZERO);
+ 		if (buf == NULL)
+ 			return (ENOMEM);
+-		ses->ses_buflen = rlen;
++		ses->ses_buflen = buflen;
+ 	}
+ 
+ 	/* CBC uses 16, CTR/XTS only 8. */
+@@ -507,9 +513,7 @@
+ 
+ 	if (crda) {
+ 		/* Supply GMAC with AAD */
+-		aadlen = crda->crd_len;
+ 		if (crda->crd_flags & CRD_F_ESN) {
+-			aadlen += 4;
+ 			/* SPI */
+ 			if (crp->crp_flags & CRYPTO_F_IMBUF)
+ 				m_copydata((struct mbuf *)crp->crp_buf,
+--- a/sys/arch/amd64/amd64/process_machdep.c
++++ b/sys/arch/amd64/amd64/process_machdep.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: process_machdep.c,v 1.18 2024/11/27 05:25:56 anton Exp $	*/
++/*	$OpenBSD: process_machdep.c,v 1.18.10.1 2026/11/30 14:10:30 bluhm Exp $	*/
+ /*	$NetBSD: process_machdep.c,v 1.1 2003/04/26 18:39:31 fvdl Exp $	*/
+ 
+ /*-
+@@ -265,6 +265,7 @@
+ 	    (xsave_mask & XSTATE_COMPONENT_SSE)) {
+ 		memcpy(area->legacy_region, new_area->legacy_region,
+ 		    sizeof(area->legacy_region));
++		((struct fxsave64 *)area)->fx_mxcsr &= fpu_mxcsr_mask;
+ 		area->xsave_header.xstate_bv |= xsave_mask &
+ 		    (XSTATE_COMPONENT_X87 | XSTATE_COMPONENT_SSE);
+ 	}
+--- a/sys/arch/octeon/dev/octcrypto.c
++++ b/sys/arch/octeon/dev/octcrypto.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: octcrypto.c,v 1.8 2021/10/24 10:26:22 patrick Exp $	*/
++/*	$OpenBSD: octcrypto.c,v 1.8.20.1 2026/10/19 01:44:43 bluhm Exp $	*/
+ 
+ /*
+  * Copyright (c) 2018 Visa Hankala
+@@ -685,7 +685,7 @@
+ 	struct octcrypto_cpu *pcpu = &ses->ses_sc->sc_cpu[cpu_number()];
+ 	size_t aadlen;
+ 	size_t ivlen = 8;
+-	size_t rlen;
++	size_t rlen, buflen;
+ 	int error = 0;
+ 	unsigned int iskip = 0;
+ 	unsigned int oskip = 0;
+@@ -694,16 +694,20 @@
+ 	KASSERT(crde != NULL);
+ 
+ 	rlen = roundup(crde->crd_len, AESCTR_BLOCKSIZE);
+-	if (rlen > pcpu->pcpu_buflen) {
++	aadlen = crda->crd_len;
++	if (crda->crd_flags & CRD_F_ESN)
++		aadlen += 4;
++	buflen = roundup(MAX(crde->crd_len, aadlen), AESCTR_BLOCKSIZE);
++	if (buflen > pcpu->pcpu_buflen) {
+ 		if (pcpu->pcpu_buf != NULL) {
+ 			explicit_bzero(pcpu->pcpu_buf, pcpu->pcpu_buflen);
+ 			free(pcpu->pcpu_buf, M_DEVBUF, pcpu->pcpu_buflen);
+ 		}
+ 		pcpu->pcpu_buflen = 0;
+-		pcpu->pcpu_buf = malloc(rlen, M_DEVBUF, M_NOWAIT | M_ZERO);
++		pcpu->pcpu_buf = malloc(buflen, M_DEVBUF, M_NOWAIT | M_ZERO);
+ 		if (pcpu->pcpu_buf == NULL)
+ 			return ENOMEM;
+-		pcpu->pcpu_buflen = rlen;
++		pcpu->pcpu_buflen = buflen;
+ 	}
+ 	buf = pcpu->pcpu_buf;
+ 
+@@ -746,9 +750,7 @@
+ 	((uint8_t *)icb)[AESCTR_BLOCKSIZE - 1] = 1;
+ 
+ 	/* Prepare the AAD. */
+-	aadlen = crda->crd_len;
+ 	if (crda->crd_flags & CRD_F_ESN) {
+-		aadlen += 4;
+ 		if (crp->crp_flags & CRYPTO_F_IMBUF)
+ 			m_copydata((struct mbuf *)crp->crp_buf,
+ 			    crda->crd_skip, 4, buf);
+--- a/sys/conf/newvers.sh
++++ b/sys/conf/newvers.sh
+@@ -1,6 +1,6 @@
+ #!/bin/sh -
+ #
+-#	$OpenBSD: newvers.sh,v 1.218 2026/09/26 16:41:23 deraadt Exp $
++#	$OpenBSD: newvers.sh,v 1.218.2.1 2026/10/19 00:43:20 bluhm Exp $
+ #	$NetBSD: newvers.sh,v 1.17.2.1 1995/10/12 05:17:11 jtc Exp $
+ #
+ # Copyright (c) 1984, 1986, 1990, 1993
+@@ -71,11 +71,11 @@
+ osr="8.0"
+ 
+ cat >vers.c <<eof
++#define STATUS "-stable"		/* stable branch */
++#if 0
+ #define STATUS ""			/* release */
+-#if 0
+ #define STATUS "-beta"			/* just before a release */
+ #define STATUS "-current"		/* just after a release */
+-#define STATUS "-stable"		/* stable branch */
+ #endif
+ 
+ const char ostype[] = "${ost}";
+--- a/sys/dev/usb/utvfu.c
++++ b/sys/dev/usb/utvfu.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: utvfu.c,v 1.23 2025/02/25 22:10:39 kirill Exp $ */
++/*	$OpenBSD: utvfu.c,v 1.23.10.1 2026/10/19 12:38:40 bluhm Exp $ */
+ /*
+  * Copyright (c) 2013 Lubomir Rintel
+  * Copyright (c) 2013 Federico Simoncelli
+@@ -1411,7 +1411,7 @@
+ 	struct utvfu_softc *sc = v;
+ 	caddr_t p = NULL;
+ 
+-	if (off < sc->sc_mmap_bufsz) {
++	if (sc->sc_mmap_buffer != NULL && off < sc->sc_mmap_bufsz) {
+ 		if ((sc->sc_flags & UTVFU_FLAG_MMAP) == 0)
+ 			sc->sc_flags |= UTVFU_FLAG_MMAP;
+ 
+@@ -1535,6 +1535,8 @@
+ utvfu_vs_free_frame(struct utvfu_softc *sc)
+ {
+ 	struct utvfu_frame_buf *fb = &sc->sc_fb;
++	uint8_t *mmap_buffer;
++	size_t mmap_bufsz;
+ 
+ 	if (fb->buf != NULL) {
+ 		free(fb->buf, M_USBDEV, fb->size);
+@@ -1542,8 +1544,12 @@
+ 	}
+ 
+ 	if (sc->sc_mmap_buffer != NULL) {
+-		free(sc->sc_mmap_buffer, M_USBDEV, sc->sc_mmap_bufsz);
++		mmap_buffer = sc->sc_mmap_buffer;
++		mmap_bufsz = sc->sc_mmap_bufsz;
+ 		sc->sc_mmap_buffer = NULL;
++		sc->sc_mmap_bufsz = 0;
++		video_mmap_revoke(mmap_buffer, mmap_bufsz);
++		free(mmap_buffer, M_USBDEV, mmap_bufsz);
+ 		memset(sc->sc_mmap, 0, sizeof(sc->sc_mmap));
+ 	}
+ 
+--- a/sys/dev/usb/uvideo.c
++++ b/sys/dev/usb/uvideo.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: uvideo.c,v 1.266 2026/06/02 20:33:29 kirill Exp $ */
++/*	$OpenBSD: uvideo.c,v 1.266.4.1 2026/10/19 12:38:40 bluhm Exp $ */
+ 
+ /*
+  * Copyright (c) 2008 Robert Nagy <robert@openbsd.org>
+@@ -2190,6 +2190,8 @@
+ uvideo_vs_free_frame(struct uvideo_softc *sc)
+ {
+ 	struct uvideo_frame_buffer *fb = &sc->sc_frame_buffer;
++	uint8_t *mmap_buffer;
++	size_t mmap_buffer_size;
+ 
+ 	if (fb->buf != NULL) {
+ 		free(fb->buf, M_USBDEV, fb->buf_size);
+@@ -2197,9 +2199,12 @@
+ 	}
+ 
+ 	if (sc->sc_mmap_buffer != NULL) {
+-		free(sc->sc_mmap_buffer, M_USBDEV, sc->sc_mmap_buffer_size);
++		mmap_buffer = sc->sc_mmap_buffer;
++		mmap_buffer_size = sc->sc_mmap_buffer_size;
+ 		sc->sc_mmap_buffer = NULL;
+ 		sc->sc_mmap_buffer_size = 0;
++		video_mmap_revoke(mmap_buffer, mmap_buffer_size);
++		free(mmap_buffer, M_USBDEV, mmap_buffer_size);
+ 	}
+ 
+ 	while (!SIMPLEQ_EMPTY(&sc->sc_mmap_q))
+@@ -3983,7 +3988,8 @@
+ uvideo_reqbufs(void *v, struct v4l2_requestbuffers *rb)
+ {
+ 	struct uvideo_softc *sc = v;
+-	int i, buf_size, buf_size_total;
++	uint32_t buf_size;
++	int i, buf_size_total;
+ 
+ 	DPRINTF(1, "%s: %s: count=%d\n", DEVNAME(sc), __func__, rb->count);
+ 
+@@ -4005,13 +4011,14 @@
+ 
+ 	/* allocate the total mmap buffer */	
+ 	buf_size = UGETDW(sc->sc_desc_probe.dwMaxVideoFrameSize);
++	if (buf_size == 0 ||
++	    buf_size > MALLOC_MAX / sc->sc_mmap_count) {
++		printf("%s: invalid video frame size!\n", DEVNAME(sc));
++		sc->sc_mmap_count = 0;
++		return (EINVAL);
++	}
+ 	buf_size_total = sc->sc_mmap_count * buf_size;
+ 	buf_size_total = round_page(buf_size_total); /* page align buffer */
+-	if (buf_size_total > MALLOC_MAX) {
+-		printf("%s: video frame size too large!\n", DEVNAME(sc));
+-		sc->sc_mmap_count = 0;
+-		return (EINVAL);
+-	}
+ 	sc->sc_mmap_buffer = malloc(buf_size_total, M_USBDEV, M_NOWAIT);
+ 	if (sc->sc_mmap_buffer == NULL) {
+ 		printf("%s: can't allocate mmap buffer!\n", DEVNAME(sc));
+--- a/sys/dev/wscons/wsdisplay.c
++++ b/sys/dev/wscons/wsdisplay.c
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: wsdisplay.c,v 1.157 2026/10/05 16:13:15 miod Exp $ */
++/* $OpenBSD: wsdisplay.c,v 1.157.2.1 2026/11/30 14:12:29 bluhm Exp $ */
+ /* $NetBSD: wsdisplay.c,v 1.82 2005/02/27 00:27:52 perry Exp $ */
+ 
+ /*
+@@ -94,6 +94,7 @@
+ #define SCR_WAITACTIVE 2	/* someone waiting on activation */
+ #define SCR_GRAPHICS 4		/* graphics mode, no text (emulation) output */
+ #define	SCR_DUMBFB 8		/* in use as dumb fb (iff SCR_GRAPHICS) */
++#define SCR_DELETING 16		/* reserved by wsdisplay_delscreen */
+ 
+ #ifdef WSDISPLAY_COMPAT_USL
+ 	const struct wscons_syncops *scr_syncops;
+@@ -485,13 +486,15 @@
+ 
+ 	if (ISSET(sc->sc_flags, SC_SWITCHPENDING))
+ 		return (EBUSY);
+-	if (scr->scr_dconf == &wsdisplay_console_conf ||
++	if (ISSET(scr->scr_flags, SCR_DELETING) ||
++	    scr->scr_dconf == &wsdisplay_console_conf ||
+ #ifdef WSDISPLAY_COMPAT_USL
+ 	    scr->scr_syncops ||
+ #endif
+ 	    ((scr->scr_flags & SCR_OPEN) && !(flags & WSDISPLAY_DELSCR_FORCE)))
+ 		return (EBUSY);
+ 
++	SET(scr->scr_flags, SCR_DELETING);
+ 	wsdisplay_closescreen(sc, scr);
+ 
+ 	/*
+@@ -862,6 +865,9 @@
+ 	if (WSDISPLAYSCREEN(dev) >= WSDISPLAY_MAXSCREEN)
+ 		return (ENXIO);
+ 	if ((scr = sc->sc_scr[WSDISPLAYSCREEN(dev)]) == NULL)
++		return (ENXIO);
++
++	if (ISSET(scr->scr_flags, SCR_DELETING))
+ 		return (ENXIO);
+ 
+ 	if (WSSCREEN_HAS_TTY(scr)) {
+@@ -1873,6 +1879,15 @@
+ 		return (res);
+ 	}
+ 
++	/* A resume wait above may have changed either screen. */
++	if ((no != WSDISPLAY_NULLSCREEN &&
++	    (sc->sc_scr[no] == NULL ||
++	    ISSET(sc->sc_scr[no]->scr_flags, SCR_DELETING))) ||
++	    (sc->sc_focus && ISSET(sc->sc_focus->scr_flags, SCR_DELETING))) {
++		splx(s);
++		return (EBUSY);
++	}
++
+ 	if ((sc->sc_focus && no == sc->sc_focusidx) ||
+ 	    (sc->sc_focus == NULL && no == WSDISPLAY_NULLSCREEN)) {
+ 		splx(s);
+@@ -1949,6 +1964,8 @@
+ wsscreen_attach_sync(struct wsscreen *scr, const struct wscons_syncops *ops,
+     void *cookie)
+ {
++	if (ISSET(scr->scr_flags, SCR_DELETING))
++		return (EBUSY);
+ 	if (scr->scr_syncops) {
+ 		/*
+ 		 * The screen is already claimed.
+--- a/sys/dev/wscons/wsemul_vt100.c
++++ b/sys/dev/wscons/wsemul_vt100.c
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: wsemul_vt100.c,v 1.49 2026/08/30 06:44:10 miod Exp $ */
++/* $OpenBSD: wsemul_vt100.c,v 1.49.4.1 2026/11/10 21:55:53 bluhm Exp $ */
+ /* $NetBSD: wsemul_vt100.c,v 1.13 2000/04/28 21:56:16 mycroft Exp $ */
+ 
+ /*
+@@ -218,7 +218,9 @@
+ 
+ 	edp->tabs = malloc(edp->ncols, M_DEVBUF, M_NOWAIT);
+ #ifdef HAVE_DOUBLE_WIDTH_HEIGHT
+-	edp->dblwid = malloc(edp->nrows, M_DEVBUF, M_NOWAIT | M_ZERO);
++	/* at least two columns needed to enable double-width characters... */
++	if (edp->ncols >= 2)
++		edp->dblwid = malloc(edp->nrows, M_DEVBUF, M_NOWAIT | M_ZERO);
+ 	edp->dw = 0;
+ #endif
+ 	edp->dcsarg = malloc(DCS_MAXLEN, M_DEVBUF, M_NOWAIT);
+@@ -266,8 +268,8 @@
+ 		vt100_initchartables(edp);
+ 		break;
+ 	case WSEMUL_CLEARSCREEN:
+-		(void)wsemul_vt100_ed(edp, 2);
+ 		edp->ccol = edp->crow = 0;
++		(void)wsemul_vt100_ed(edp, 2);	/* erase complete display */
+ 		(*edp->emulops->cursor)(edp->emulcookie,
+ 		    edp->flags & VTFL_CURSORON, 0, 0);
+ 		break;
+@@ -537,6 +539,7 @@
+ 			break;
+ 		edp->crow = edp->savedcursor_row;
+ 		edp->ccol = edp->savedcursor_col;
++		CHECK_DW;
+ 		edp->curattr = edp->savedattr;
+ 		edp->bkgdattr = edp->savedbkgdattr;
+ 		edp->attrflags = edp->savedattrflags;
+@@ -609,10 +612,10 @@
+ 		break;
+ 	case 'c': /* RIS */
+ 		wsemul_vt100_reset(edp);
+-		rc = wsemul_vt100_ed(edp, 2);
++		edp->ccol = edp->crow = 0;
++		rc = wsemul_vt100_ed(edp, 2);	/* erase complete display */
+ 		if (rc != 0)
+ 			break;
+-		edp->ccol = edp->crow = 0;
+ 		break;
+ 	case '(': case ')': case '*': case '+': /* SCS */
+ 		edp->designating = instate->inchar - '(';
+@@ -1027,6 +1030,7 @@
+ 					return rc;
+ 			}
+ 			edp->dblwid[edp->crow] = 1;
++			/* inline CHECK_DW */
+ 			edp->dw = 1;
+ 			if (edp->ccol > (edp->ncols >> 1) - 1)
+ 				edp->ccol = (edp->ncols >> 1) - 1;
+@@ -1045,6 +1049,7 @@
+ 		}
+ 		edp->ccol = 0;
+ 		edp->crow = 0;
++		CHECK_DW;
+ 		break;
+ 	default:
+ #ifdef VT100_PRINTUNKNOWN
+@@ -1213,6 +1218,7 @@
+ 			}
+ 			wsemul_reset_abortstate(&edp->abortstate);
+ 			edp->crow -= lines;
++			CHECK_DW;
+ 		}
+ #endif
+ 
+--- a/sys/dev/wscons/wsemul_vt100_subr.c
++++ b/sys/dev/wscons/wsemul_vt100_subr.c
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: wsemul_vt100_subr.c,v 1.32 2024/11/05 15:54:12 miod Exp $ */
++/* $OpenBSD: wsemul_vt100_subr.c,v 1.32.10.1 2026/11/10 21:55:53 bluhm Exp $ */
+ /* $NetBSD: wsemul_vt100_subr.c,v 1.7 2000/04/28 21:56:16 mycroft Exp $ */
+ 
+ /*
+@@ -74,8 +74,8 @@
+ 			memmove(&edp->dblwid[edp->scrreg_startrow],
+ 			    &edp->dblwid[edp->scrreg_startrow + n], help);
+ 		memset(&edp->dblwid[edp->scrreg_startrow + help], 0, n);
+-	}
+-	CHECK_DW;
++		CHECK_DW;
++	}
+ #endif
+ 
+ 	return 0;
+@@ -111,8 +111,8 @@
+ 			memmove(&edp->dblwid[edp->scrreg_startrow + n],
+ 			    &edp->dblwid[edp->scrreg_startrow], help);
+ 		memset(&edp->dblwid[edp->scrreg_startrow], 0, n);
+-	}
+-	CHECK_DW;
++		CHECK_DW;
++	}
+ #endif
+ 
+ 	return 0;
+@@ -477,7 +477,7 @@
+ 		break;
+ 	case 'G': /* CHA */
+ 	case '`': /* HPA */
+-		edp->ccol = min(DEF1_ARG(0), edp->ncols) - 1;
++		edp->ccol = min(DEF1_ARG(0), NCOLS) - 1;
+ 		break;
+ 	case 'H': /* CUP */
+ 	case 'f': /* HVP */
+@@ -565,6 +565,7 @@
+ 		break;
+ 	case 'd': /* VPA */
+ 		edp->crow = min(DEF1_ARG(0), edp->nrows) - 1;
++		CHECK_DW;
+ 		break;
+ 	case 'g': /* TBC */
+ 		if (edp->tabs != NULL)
+@@ -738,6 +739,7 @@
+ 		edp->crow = ((edp->flags & VTFL_DECOM) ?
+ 			     edp->scrreg_startrow : 0);
+ 		edp->ccol = 0;
++		CHECK_DW;
+ 		break;
+ 	case 's':
+ 		edp->flags |= VTFL_SAVEDCURS;
+@@ -748,6 +750,7 @@
+ 		if (edp->flags & VTFL_SAVEDCURS) {
+ 			edp->crow = edp->savedcursor_row;
+ 			edp->ccol = edp->savedcursor_col;
++			CHECK_DW;
+ 		}
+ 		break;
+ 	case 'y':
+--- a/sys/kern/kern_event.c
++++ b/sys/kern/kern_event.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: kern_event.c,v 1.206 2026/06/01 18:24:58 mvs Exp $	*/
++/*	$OpenBSD: kern_event.c,v 1.206.2.1 2026/11/17 12:25:45 bluhm Exp $	*/
+ 
+ /*-
+  * Copyright (c) 1999,2000,2001 Jonathan Lemon <jlemon@FreeBSD.org>
+@@ -380,6 +380,8 @@
+ 	if (pr->ps_flags & PS_EXITING)
+ 		goto fail;
+ 
++	/* Keep exit1() from passing us while the list lock can sleep. */
++	refcnt_take(&pr->ps_refcnt);
+ 	kn->kn_ptr.p_process = pr;
+ 	kn->kn_flags |= EV_CLEAR;		/* automatically set */
+ 
+@@ -402,6 +404,7 @@
+ 	mtx_leave(&pr->ps_mtx);
+ 	if (!nolock)
+ 		rw_exit_write(&kqueue_ps_list_lock);
++	refcnt_rele_wake(&pr->ps_refcnt);
+ 
+ 	KERNEL_UNLOCK();
+ 
+--- a/sys/kern/kern_unveil.c
++++ b/sys/kern/kern_unveil.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: kern_unveil.c,v 1.57 2026/04/11 17:04:55 deraadt Exp $	*/
++/*	$OpenBSD: kern_unveil.c,v 1.57.4.1 2026/11/04 15:18:12 bluhm Exp $	*/
+ 
+ /*
+  * Copyright (c) 2017-2019 Bob Beck <beck@openbsd.org>
+@@ -647,6 +647,7 @@
+ 	struct process *pr = p->p_p;
+ 	struct unveil *uv = NULL, *nuv;
+ 	struct unvname *tname = NULL;
++	size_t nvisited = 0;
+ 
+ 	if (ni->ni_pledge == PLEDGE_UNVEIL || pr->ps_uvpaths == NULL)
+ 		return (0);
+@@ -754,6 +755,8 @@
+ 	 * access is allowed or not.
+ 	 */
+ 	for (uv = ni->ni_unveil_match; uv != NULL; uv = nuv) {
++		if (nvisited++ >= pr->ps_uvvcount)
++			break;
+ 		if (unveil_flagmatch(ni, uv->uv_flags)) {
+ 			DPRINTF("unveil: %s(%d): matched \"%s\" underneath/at "
+ 			    "vnode %p\n", pr->ps_comm, pr->ps_pid,
+--- a/sys/kern/spec_vnops.c
++++ b/sys/kern/spec_vnops.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: spec_vnops.c,v 1.114 2025/03/27 23:30:54 tedu Exp $	*/
++/*	$OpenBSD: spec_vnops.c,v 1.114.8.1 2026/11/25 13:36:55 bluhm Exp $	*/
+ /*	$NetBSD: spec_vnops.c,v 1.29 1996/04/22 01:42:38 christos Exp $	*/
+ 
+ /*
+@@ -53,6 +53,7 @@
+ #define v_lastr v_specinfo->si_lastr
+ 
+ int	spec_open_clone(struct vop_open_args *);
++int	lf_specadvlock(struct specinfo **, caddr_t, int, struct flock *, int);
+ 
+ struct vnodechain speclisth[SPECHSZ];
+ 
+@@ -662,8 +663,8 @@
+ 	struct vop_advlock_args *ap = v;
+ 	struct vnode *vp = ap->a_vp;
+ 
+-	return (lf_advlock(&vp->v_speclockf, (off_t)0, ap->a_id,
+-		ap->a_op, ap->a_fl, ap->a_flags));
++	return (lf_specadvlock(&vp->v_specinfo, ap->a_id, ap->a_op,
++	    ap->a_fl, ap->a_flags));
+ }
+ 
+ /*
+--- a/sys/kern/tty_pty.c
++++ b/sys/kern/tty_pty.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: tty_pty.c,v 1.116 2025/09/25 08:46:50 mvs Exp $	*/
++/*	$OpenBSD: tty_pty.c,v 1.116.6.1 2026/11/17 12:14:22 bluhm Exp $	*/
+ /*	$NetBSD: tty_pty.c,v 1.33.4.1 1996/06/02 09:08:11 mrg Exp $	*/
+ 
+ /*
+@@ -819,6 +819,11 @@
+ 	} else if (cdevsw[major(dev)].d_open == ptcopen)
+ 		switch (cmd) {
+ 
++		case TIOCSCTTY:
++		case TIOCNOTTY:
++		case TIOCSPGRP:
++			return (ENOTTY);
++
+ 		case TIOCGPGRP:
+ 			/*
+ 			 * We avoid calling ttioctl on the controller since,
+--- a/sys/kern/vfs_lockf.c
++++ b/sys/kern/vfs_lockf.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: vfs_lockf.c,v 1.50 2022/08/14 01:58:28 jsg Exp $	*/
++/*	$OpenBSD: vfs_lockf.c,v 1.50.18.1 2026/11/25 13:36:55 bluhm Exp $	*/
+ /*	$NetBSD: vfs_lockf.c,v 1.7 1996/02/04 02:18:21 christos Exp $	*/
+ 
+ /*
+@@ -43,6 +43,7 @@
+ #include <sys/lockf.h>
+ #include <sys/rwlock.h>
+ #include <sys/unistd.h>
++#include <sys/specdev.h>
+ 
+ /*
+  * The lockf structure is a kernel structure which contains the information
+@@ -102,6 +103,8 @@
+ #define	LFPRINT(args, level)
+ #endif
+ 
++static int lf_doadvlock(struct lockf_state **, off_t, caddr_t, int,
++    struct flock *, int);
+ struct lockf *lf_alloc(uid_t, int);
+ void lf_free(struct lockf *);
+ int lf_clearlock(struct lockf *);
+@@ -114,6 +117,8 @@
+ int lf_deadlock(struct lockf *);
+ void ls_ref(struct lockf_state *);
+ void ls_rele(struct lockf_state *);
++int lf_specadvlock(struct specinfo **, caddr_t, int, struct flock *, int);
++struct specinfo *lf_purgespec(struct specinfo **);
+ 
+ /*
+  * Serializes access to each instance of struct lockf and struct lockf_state
+@@ -213,6 +218,36 @@
+  */
+ int
+ lf_advlock(struct lockf_state **state, off_t size, caddr_t id, int op,
++    struct flock *fl, int flags)
++{
++	int error;
++
++	rw_enter_write(&lockf_lock);
++	error = lf_doadvlock(state, size, id, op, fl, flags);
++	rw_exit_write(&lockf_lock);
++	return (error);
++}
++
++/*
++ * Resolve the lock-state slot while the device is still attached.
++ */
++int
++lf_specadvlock(struct specinfo **sip, caddr_t id, int op, struct flock *fl,
++    int flags)
++{
++	int error;
++
++	rw_enter_write(&lockf_lock);
++	if (*sip == NULL)
++		error = EBADF;
++	else
++		error = lf_doadvlock(&(*sip)->si_lockf, 0, id, op, fl, flags);
++	rw_exit_write(&lockf_lock);
++	return (error);
++}
++
++static int
++lf_doadvlock(struct lockf_state **state, off_t size, caddr_t id, int op,
+     struct flock *fl, int flags)
+ {
+ 	struct proc *p = curproc;
+@@ -257,7 +292,7 @@
+ 		end = -1;
+ 	}
+ 
+-	rw_enter_write(&lockf_lock);
++	rw_assert_wrlock(&lockf_lock);
+ 	ls = *state;
+ 
+ 	/*
+@@ -312,7 +347,6 @@
+ 	}
+ 
+ out:
+-	rw_exit_write(&lockf_lock);
+ 	return (error);
+ }
+ 
+@@ -718,25 +752,32 @@
+ }
+ 
+ /*
+- * Purge all locks associated with the given lock state.
+- */
+-void
+-lf_purgelocks(struct lockf_state **state)
+-{
++ * Detach the device before sleeping, so no new request can join the drain.
++ * Return its storage only after the last lock-state reference is gone.
++ */
++struct specinfo *
++lf_purgespec(struct specinfo **sip)
++{
++	struct specinfo *si;
+ 	struct lockf_state *ls;
+ 	struct lockf *lock;
+ 
+ 	rw_enter_write(&lockf_lock);
+ 
+-	ls = *state;
++	si = *sip;
++	*sip = NULL;
++	ls = si->si_lockf;
+ 	if (ls == NULL)
+ 		goto out;
+ 
+ 	ls_ref(ls);
+ 
++	/* Include waiters already woken by a concurrent unlock. */
++	TAILQ_FOREACH(lock, &ls->ls_pending, lf_entry)
++		lock->lf_flags |= F_INTR;
+ 	/* Interrupt blocked locks and wait for all of them to finish. */
+ 	TAILQ_FOREACH(lock, &ls->ls_locks, lf_entry) {
+-		LFPRINT(("lf_purgelocks: wakeup", lock), DEBUG_SETLOCK);
++		LFPRINT(("lf_purgespec: wakeup", lock), DEBUG_SETLOCK);
+ 		lf_wakelock(lock, F_INTR);
+ 	}
+ 	while (!TAILQ_EMPTY(&ls->ls_pending))
+@@ -757,6 +798,7 @@
+ 
+ out:
+ 	rw_exit_write(&lockf_lock);
++	return (si);
+ }
+ 
+ /*
+--- a/sys/kern/vfs_subr.c
++++ b/sys/kern/vfs_subr.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: vfs_subr.c,v 1.335 2026/06/30 14:04:03 kirill Exp $	*/
++/*	$OpenBSD: vfs_subr.c,v 1.335.2.1 2026/11/25 13:36:55 bluhm Exp $	*/
+ /*	$NetBSD: vfs_subr.c,v 1.53 1996/04/22 01:39:13 christos Exp $	*/
+ 
+ /*
+@@ -106,6 +106,8 @@
+ struct mntlist mountlist;	/* mounted filesystem list */
+ 
+ void	vclean(struct vnode *, int, struct proc *);
++static int vclean_start(struct vnode *, int, struct proc *);
++static void vclean_finish(struct vnode *, int);
+ 
+ void insmntque(struct vnode *, struct mount *);
+ int getdevvp(dev_t, struct vnode **, enum vtype);
+@@ -126,6 +128,8 @@
+ #ifdef DEBUG
+ void printlockedvnodes(void);
+ #endif
++
++struct specinfo *lf_purgespec(struct specinfo **);
+ 
+ struct pool vnode_pool;
+ 
+@@ -426,6 +430,12 @@
+ 		numvnodes++;
+ 	} else {
+ 		TAILQ_FOREACH(vp, listhd, v_freelist) {
++			mtx_enter(&vnode_mtx);
++			if (vp->v_lflag & VXLOCK) {
++				mtx_leave(&vnode_mtx);
++				continue;
++			}
++			mtx_leave(&vnode_mtx);
+ 			if (VOP_ISLOCKED(vp) == 0)
+ 				break;
+ 		}
+@@ -1027,8 +1037,19 @@
+ void
+ vclean(struct vnode *vp, int flags, struct proc *p)
+ {
+-	int active, do_wakeup = 0, error;
+-	int s;
++	int active;
++
++	active = vclean_start(vp, flags, p);
++	vclean_finish(vp, active);
++}
++
++/*
++ * Keep VXLOCK and any temporary reference until vclean_finish().
++ */
++static int
++vclean_start(struct vnode *vp, int flags, struct proc *p)
++{
++	int active, error;
+ 
+ 	/*
+ 	 * Check to see if the vnode is in use.
+@@ -1110,6 +1131,26 @@
+ 	 */
+ 	if (VOP_RECLAIM(vp, p))
+ 		panic("vclean: cannot reclaim");
++	cache_purge(vp);
++
++	/*
++	 * Done with purge, notify sleepers of the grim news.
++	 */
++	vp->v_op = &dead_vops;
++	VN_KNOTE(vp, NOTE_REVOKE);
++	vp->v_tag = VT_NON;
++#ifdef VFSLCKDEBUG
++	vp->v_flag &= ~VLOCKSWORK;
++#endif
++	return (active);
++}
++
++static void
++vclean_finish(struct vnode *vp, int active)
++{
++	int do_wakeup = 0;
++	int s;
++
+ 	if (active) {
+ 		vp->v_usecount--;
+ 		if (vp->v_usecount == 0) {
+@@ -1120,18 +1161,9 @@
+ 			splx(s);
+ 		}
+ 	}
+-	cache_purge(vp);
+-
+-	/*
+-	 * Done with purge, notify sleepers of the grim news.
+-	 */
+-	vp->v_op = &dead_vops;
+-	VN_KNOTE(vp, NOTE_REVOKE);
+-	vp->v_tag = VT_NON;
+-#ifdef VFSLCKDEBUG
+-	vp->v_flag &= ~VLOCKSWORK;
+-#endif
++
+ 	mtx_enter(&vnode_mtx);
++	KASSERT(vp->v_lflag & VXLOCK);
+ 	vp->v_lflag &= ~VXLOCK;
+ 	if (vp->v_lflag & VXWANT) {
+ 		vp->v_lflag &= ~VXWANT;
+@@ -1172,9 +1204,10 @@
+ void
+ vgonel(struct vnode *vp, struct proc *p)
+ {
++	struct specinfo *si;
+ 	struct vnode *vq;
+ 	struct vnode *vx;
+-	int s;
++	int active, s, purgespec = 0;
+ 
+ 	KASSERT(vp->v_uvcount == 0);
+ 
+@@ -1194,7 +1227,7 @@
+ 	/*
+ 	 * Clean out the filesystem specific data.
+ 	 */
+-	vclean(vp, DOCLOSE, p);
++	active = vclean_start(vp, DOCLOSE, p);
+ 	/*
+ 	 * Delete from old mount point vnode list, if on one.
+ 	 */
+@@ -1228,15 +1261,19 @@
+ 				vx->v_flag &= ~VALIASED;
+ 			vp->v_flag &= ~VALIASED;
+ 		}
+-		lf_purgelocks(&vp->v_speclockf);
+-		free(vp->v_specinfo, M_VNODE, sizeof(struct specinfo));
+-		vp->v_specinfo = NULL;
+-	}
++		purgespec = 1;
++	}
++
+ 	/*
+ 	 * If it is on the freelist and not already at the head,
+ 	 * move it to the head of the list.
+ 	 */
+ 	vp->v_type = VBAD;
++
++	if (purgespec) {
++		si = lf_purgespec(&vp->v_specinfo);
++		free(si, M_VNODE, sizeof(*si));
++	}
+ 
+ 	/*
+ 	 * Move onto the free list, unless we were called from
+@@ -1254,6 +1291,8 @@
+ 		}
+ 	}
+ 	splx(s);
++
++	vclean_finish(vp, active);
+ }
+ 
+ /*
+--- a/sys/lib/libz/deflate.c
++++ b/sys/lib/libz/deflate.c
+@@ -667,7 +667,18 @@
+         adler32(0L, Z_NULL, 0);
+     s->last_flush = -2;
+ 
+-    _tr_init(s);
++    {
++        /* Retain the hash work done for level 0. */
++        int matches = s->level == 0 ? s->matches : 0;
++        _tr_init(s);
++        s->matches = matches;
++    }
++
++    /* Keep the window and the hash, but drop what was left unfinished */
++    s->block_start = (long)s->strstart;
++    s->lookahead = 0;
++    s->match_length = s->prev_length = MIN_MATCH-1;
++    s->match_available = 0;
+ 
+     return Z_OK;
+ }
+@@ -679,6 +690,7 @@
+     s->window_size = (ulg)2L*s->w_size;
+ 
+     CLEAR_HASH(s);
++    s->matches = 0;             /* the hash is clear */
+ 
+     /* Set the default configuration parameters:
+      */
+@@ -741,18 +753,23 @@
+ int ZEXPORT deflatePrime(z_streamp strm, int bits, int value) {
+     deflate_state *s;
+     int put;
++    int need;
+ 
+     if (deflateStateCheck(strm)) return Z_STREAM_ERROR;
+     s = strm->state;
+-#ifdef LIT_MEM
+-    if (bits < 0 || bits > 16 ||
+-        (uchf *)s->d_buf < s->pending_out + ((Buf_size + 7) >> 3))
++    if (bits < 0 || bits > 16)
+         return Z_BUF_ERROR;
+-#else
+-    if (bits < 0 || bits > 16 ||
+-        s->sym_buf < s->pending_out + ((Buf_size + 7) >> 3))
++    if (s->pending_out != s->pending_buf) {
++        /* move partially flushed pending output to buffer start */
++        Bytef *to = s->pending_buf, *from = s->pending_out;
++        ulg n = s->pending;
++        while (n--)
++            *to++ = *from++;
++        s->pending_out = s->pending_buf;
++    }
++    need = (s->bi_valid + bits) >> 3;
++    if (s->pending_buf_size - s->pending < (ulg)need)
+         return Z_BUF_ERROR;
+-#endif
+     do {
+         put = Buf_size - s->bi_valid;
+         if (put > bits)
+--- a/sys/lib/libz/infback.c
++++ b/sys/lib/libz/infback.c
+@@ -460,8 +460,6 @@
+             /* use inflate_fast() if we have enough input and output */
+             if (have >= 6 && left >= 258) {
+                 RESTORE();
+-                if (state->whave < state->wsize)
+-                    state->whave = state->wsize - left;
+                 inflate_fast(strm, state->wsize);
+                 LOAD();
+                 break;
+--- a/sys/lib/libz/inflate.c
++++ b/sys/lib/libz/inflate.c
+@@ -545,17 +545,17 @@
+             }
+             DROPBITS(4);
+             len = BITS(4) + 8;
++            if (len > 15 || (state->wbits != 0 && len > state->wbits)) {
++#ifdef SMALL
++                strm->msg = (z_const char *)"error";
++#else
++                strm->msg = (z_const char *)"invalid window size";
++#endif
++                state->mode = BAD;
++                break;
++            }
+             if (state->wbits == 0)
+                 state->wbits = len;
+-            if (len > 15 || len > state->wbits) {
+-#ifdef SMALL
+-                strm->msg = (z_const char *)"error";
+-#else
+-                strm->msg = (z_const char *)"invalid window size";
+-#endif
+-                state->mode = BAD;
+-                break;
+-            }
+             state->dmax = 1U << len;
+             state->flags = 0;               /* indicate zlib header */
+             Tracev((stderr, "inflate:   zlib header ok\n"));
+@@ -973,7 +973,7 @@
+                 /* fallthrough */
+         case LEN:
+ #ifndef SLOW
+-            if (have >= 6 && left >= 258) {
++            if (have >= 6 && left >= 258 && bits < 8) {
+                 RESTORE();
+                 inflate_fast(strm, out);
+                 LOAD();
+@@ -1391,6 +1391,14 @@
+     inflateReset(strm);
+     strm->total_in = in;  strm->total_out = out;
+     state->flags = flags;
++    if (state->wbits == 0) {
++        /* we never got to see a header for the window size -- set to max */
++        if (state->window != Z_NULL) {
++            ZFREE(strm, state->window, 1U << state->wbits);
++            state->window = Z_NULL;
++        }
++        state->wbits = 15;
++    }
+     state->mode = TYPE;
+     return Z_OK;
+ }
+--- a/sys/net/bsd-comp.c
++++ b/sys/net/bsd-comp.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: bsd-comp.c,v 1.18 2025/07/07 02:28:50 jsg Exp $	*/
++/*	$OpenBSD: bsd-comp.c,v 1.18.8.1 2026/10/19 00:50:08 bluhm Exp $	*/
+ /*	$NetBSD: bsd-comp.c,v 1.6 1996/10/13 02:10:58 christos Exp $	*/
+ 
+ /* Because this code is derived from the 4.3BSD compress source:
+@@ -909,7 +909,7 @@
+ 	    break;
+ 	}
+ 
+-	if (incode > max_ent + 2 || incode > db->maxmaxcode
++	if (incode > max_ent + 1 || incode > db->maxmaxcode
+ 	    || (incode > max_ent && oldcode == CLEAR)) {
+ 	    m_freem(mret);
+ 	    if (db->debug) {
+--- a/sys/net/fq_codel.c
++++ b/sys/net/fq_codel.c
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: fq_codel.c,v 1.21 2026/08/13 09:01:49 bket Exp $ */
++/* $OpenBSD: fq_codel.c,v 1.21.4.1 2026/11/04 15:15:09 bluhm Exp $ */
+ 
+ /*
+  * Copyright (c) 2017 Mike Belopuhov
+@@ -461,7 +461,16 @@
+ 		case DROPPING:
+ 			m = codel_commit(cd, m);
+ 			ml_enqueue(free_ml, m);
+-			cd->drops++;
++
++			/*
++			 * Prevent counter wrap. Once drops saturates, lower
++			 * ldrops to preserve the delta for grace-period reuse,
++			 * until the delta itself saturates
++			 */
++			if (cd->drops < USHRT_MAX)
++				cd->drops++;
++			else if (cd->ldrops > 0)
++				cd->ldrops--;
+ 
+ 			*dpkts += 1;
+ 			*dbytes += m->m_pkthdr.len;
+--- a/sys/net/if_spppsubr.c
++++ b/sys/net/if_spppsubr.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: if_spppsubr.c,v 1.202 2026/06/14 05:39:23 mvs Exp $	*/
++/*	$OpenBSD: if_spppsubr.c,v 1.202.4.1 2026/11/30 14:15:42 bluhm Exp $	*/
+ /*
+  * Synchronous PPP link level subroutines.
+  *
+@@ -1829,7 +1829,7 @@
+ 				addlog("[invalid] ");
+ 			break;
+ 		case LCP_OPT_AUTH_PROTO:
+-			if (len < 4) {
++			if (len < 4 || p[1] < 4) {
+ 				if (debug)
+ 					addlog("[invalid] ");
+ 				break;
+@@ -3388,6 +3388,9 @@
+ 	h = mtod (m, struct lcp_header*);
+ 	if (len > ntohs (h->len))
+ 		len = ntohs (h->len);
++	if ((h->type == CHAP_RESPONSE && sp->hisauth.proto != PPP_CHAP) ||
++	    (h->type != CHAP_RESPONSE && sp->myauth.proto != PPP_CHAP))
++		return;
+ 
+ 	switch (h->type) {
+ 	/* challenge, failure and success are his authproto */
+@@ -3781,6 +3784,9 @@
+ 	h = mtod (m, struct lcp_header*);
+ 	if (len > ntohs (h->len))
+ 		len = ntohs (h->len);
++	if ((h->type == PAP_REQ && sp->hisauth.proto != PPP_PAP) ||
++	    (h->type != PAP_REQ && sp->myauth.proto != PPP_PAP))
++		return;
+ 	switch (h->type) {
+ 	/* PAP request is my authproto */
+ 	case PAP_REQ:
+--- a/sys/net/pf.c
++++ b/sys/net/pf.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: pf.c,v 1.1242 2026/10/02 09:40:22 sashan Exp $ */
++/*	$OpenBSD: pf.c,v 1.1242.2.1 2026/11/30 14:46:39 bluhm Exp $ */
+ 
+ /*
+  * Copyright (c) 2001 Daniel Hartmeier
+@@ -1338,10 +1338,14 @@
+ 			sks = pf_state_key_ref(skw);
+ 		}
+ 		st->key[PF_SK_STACK] = sks;
+-	} else if (pf_state_key_attach(sks, st, PF_SK_STACK) == NULL) {
+-		pf_state_key_detach(st, PF_SK_WIRE);
+-		PF_STATE_EXIT_WRITE();
+-		return (-1);
++	} else {
++		sks = pf_state_key_attach(sks, st, PF_SK_STACK);
++		if (sks == NULL) {
++			pf_state_key_detach(st, PF_SK_WIRE);
++			pf_state_key_unref(skw);
++			PF_STATE_EXIT_WRITE();
++			return (-1);
++		}
+ 	}
+ 
+ 	if (st->id == 0 && st->creatorid == 0) {
+--- a/sys/netinet/tcp_input.c
++++ b/sys/netinet/tcp_input.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: tcp_input.c,v 1.469 2026/09/18 22:14:46 bluhm Exp $	*/
++/*	$OpenBSD: tcp_input.c,v 1.469.2.3 2026/11/30 14:38:48 bluhm Exp $	*/
+ /*	$NetBSD: tcp_input.c,v 1.23 1996/02/13 23:43:44 christos Exp $	*/
+ 
+ /*
+@@ -158,6 +158,8 @@
+ 	if_put(ifp); \
+ } while (0)
+ 
++#define	TCP_REASS_MAXQLEN 100	/* Max # segments per reassembly queue */
++
+ int	 tcp_input_solocked(struct mbuf **, int *, int, int, struct socket **);
+ int	 tcp_mss_adv(struct rtentry *, int);
+ int	 tcp_flush_queue(struct tcpcb *);
+@@ -195,7 +197,19 @@
+ int
+ tcp_reass(struct tcpcb *tp, struct tcphdr *th, struct mbuf *m, int *tlen)
+ {
++	struct socket *so = tp->t_inpcb->inp_socket;
+ 	struct tcpqent *p, *q, *nq, *tiqe;
++	u_int qlimit;
++
++	/* Room for a full window of segments of at least 1 KB. */
++	qlimit = max(TCP_REASS_MAXQLEN, READ_ONCE(so->so_rcv.sb_hiwat) / 1024);
++
++	/* Bound the linear search through a per-connection queue. */
++	if (tp->t_segqlen >= qlimit && th->th_seq != tp->rcv_nxt) {
++		tcpstat_inc(tcps_rcvmemdrop);
++		m_freem(m);
++		return (-1);
++	}
+ 
+ 	/*
+ 	 * Allocate a new queue entry, before we throw away any data.
+@@ -211,6 +225,7 @@
+ 			/* Reuse last entry since new segment fills a hole */
+ 			m_freem(tiqe->tcpqe_m);
+ 			TAILQ_REMOVE(&tp->t_segq, tiqe, tcpqe_q);
++			tp->t_segqlen--;
+ 		}
+ 		if (tiqe == NULL || th->th_seq != tp->rcv_nxt) {
+ 			/* Flush segment queue for this connection */
+@@ -275,6 +290,7 @@
+ 		nq = TAILQ_NEXT(q, tcpqe_q);
+ 		m_freem(q->tcpqe_m);
+ 		TAILQ_REMOVE(&tp->t_segq, q, tcpqe_q);
++		tp->t_segqlen--;
+ 		pool_put(&tcpqe_pool, q);
+ 	}
+ 
+@@ -287,6 +303,7 @@
+ 	} else {
+ 		TAILQ_INSERT_AFTER(&tp->t_segq, p, tiqe, tcpqe_q);
+ 	}
++	tp->t_segqlen++;
+ 
+ 	if (th->th_seq != tp->rcv_nxt)
+ 		return (0);
+@@ -318,6 +335,7 @@
+ 
+ 		nq = TAILQ_NEXT(q, tcpqe_q);
+ 		TAILQ_REMOVE(&tp->t_segq, q, tcpqe_q);
++		tp->t_segqlen--;
+ 		if (so->so_rcv.sb_state & SS_CANTRCVMORE)
+ 			m_freem(q->tcpqe_m);
+ 		else {
+@@ -1801,7 +1819,7 @@
+ 
+ 					soisdisconnected(so);
+ 					maxidle = TCPTV_KEEPCNT *
+-					    atomic_load_int(&tcp_keepidle);
++					    atomic_load_int(&tcp_keepintvl);
+ 					TCP_TIMER_ARM(tp, TCPT_2MSL, maxidle);
+ 				}
+ 				tp->t_state = TCPS_FIN_WAIT_2;
+@@ -3369,6 +3387,11 @@
+ 	uint64_t now;
+ 	int lastref, do_ecn = 0;
+ 
++	/*
++	 * Routes in rt_timer are only protected by exclusive netlock.  Grab
++	 * shared netlock here to avoid that syn_cache_put() frees a route.
++	 */
++	NET_LOCK_SHARED();
+ 	mtx_enter(&syn_cache_mtx);
+ 	inp = in_pcbref(sc->sc_inplisten);
+ 	if (inp == NULL)
+@@ -3397,7 +3420,6 @@
+ 		refcnt_take(&sc->sc_refcnt);
+ 	mtx_leave(&syn_cache_mtx);
+ 
+-	NET_LOCK_SHARED();
+ 	so = in_pcbsolock(inp);
+ 	if (so != NULL) {
+ 		now = tcp_now();
+@@ -3408,10 +3430,10 @@
+ 		tcpstat_inc(tcps_sc_retransmitted);
+ 	}
+ 	in_pcbsounlock(inp, so);
+-	NET_UNLOCK_SHARED();
+ 
+ 	in_pcbunref(inp);
+ 	syn_cache_put(sc);
++	NET_UNLOCK_SHARED();
+ 	return;
+ 
+  dropit:
+@@ -3425,6 +3447,7 @@
+  freeit:
+ 	mtx_leave(&syn_cache_mtx);
+ 	syn_cache_put(sc);
++	NET_UNLOCK_SHARED();
+ }
+ 
+ /*
+--- a/sys/netinet/tcp_output.c
++++ b/sys/netinet/tcp_output.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: tcp_output.c,v 1.158 2026/01/01 05:28:23 jsg Exp $	*/
++/*	$OpenBSD: tcp_output.c,v 1.158.4.1 2026/11/10 21:49:53 bluhm Exp $	*/
+ /*	$NetBSD: tcp_output.c,v 1.16 1997/06/03 16:17:09 kml Exp $	*/
+ 
+ /*
+@@ -306,9 +306,8 @@
+ 		}
+ 	}
+ 
+-	if (!sack_rxmit) {
++	if (!sack_rxmit)
+ 		len = ulmin(so->so_snd.sb_cc, win) - off;
+-	}
+ 
+ 	if (len < 0) {
+ 		/*
+@@ -347,7 +346,7 @@
+ 		    ((tp->t_flags & TF_SIGNATURE) == 0) &&
+ #endif
+ 		    len >= 2 * tp->t_maxseg &&
+-		    tp->rcv_numsacks == 0 && sack_rxmit == 0 &&
++		    tp->rcv_numsacks == 0 && !sack_rxmit &&
+ 		    !(flags & (TH_SYN|TH_RST|TH_FIN))) {
+ 			tso = 1;
+ 			/* avoid small chopped packets */
+@@ -931,11 +930,8 @@
+ 				tp->t_flags |= TF_SENTFIN;
+ 			}
+ 		}
+-		if (tp->sack_enable) {
+-			if (sack_rxmit && (p->rxmit != tp->snd_nxt)) {
+-				goto timer;
+-			}
+-		}
++		if (sack_rxmit)
++			goto timer;
+ 		tp->snd_nxt += len;
+ 		if (SEQ_GT(tp->snd_nxt, tp->snd_max)) {
+ 			tp->snd_max = tp->snd_nxt;
+@@ -959,7 +955,7 @@
+ 		 * of retransmit time.
+ 		 */
+  timer:
+-		if (tp->sack_enable && sack_rxmit &&
++		if (sack_rxmit &&
+ 		    TCP_TIMER_ISARMED(tp, TCPT_REXMT) == 0 &&
+ 		    tp->snd_nxt != tp->snd_max) {
+ 			TCP_TIMER_ARM(tp, TCPT_REXMT, tp->t_rxtcur);
+--- a/sys/netinet/tcp_subr.c
++++ b/sys/netinet/tcp_subr.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: tcp_subr.c,v 1.216 2025/07/18 08:39:14 mvs Exp $	*/
++/*	$OpenBSD: tcp_subr.c,v 1.216.6.1 2026/11/30 14:23:23 bluhm Exp $	*/
+ /*	$NetBSD: tcp_subr.c,v 1.22 1996/02/13 23:44:00 christos Exp $	*/
+ 
+ /*
+@@ -543,6 +543,7 @@
+ 		pool_put(&tcpqe_pool, qe);
+ 		rv = 1;
+ 	}
++	tp->t_segqlen = 0;
+ 	return (rv);
+ }
+ 
+--- a/sys/netinet/tcp_usrreq.c
++++ b/sys/netinet/tcp_usrreq.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: tcp_usrreq.c,v 1.253 2025/10/24 15:09:56 bluhm Exp $	*/
++/*	$OpenBSD: tcp_usrreq.c,v 1.253.4.1 2026/11/30 14:38:48 bluhm Exp $	*/
+ /*	$NetBSD: tcp_usrreq.c,v 1.20 1996/02/13 23:44:16 christos Exp $	*/
+ 
+ /*
+@@ -1116,7 +1116,7 @@
+ 			int maxidle;
+ 
+ 			maxidle = TCPTV_KEEPCNT *
+-			    atomic_load_int(&tcp_keepidle);
++			    atomic_load_int(&tcp_keepintvl);
+ 			TCP_TIMER_ARM(tp, TCPT_2MSL, maxidle);
+ 		}
+ 	}
+--- a/sys/netinet/tcp_var.h
++++ b/sys/netinet/tcp_var.h
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: tcp_var.h,v 1.196 2025/09/16 17:29:35 bluhm Exp $	*/
++/*	$OpenBSD: tcp_var.h,v 1.196.6.1 2026/11/30 14:23:23 bluhm Exp $	*/
+ /*	$NetBSD: tcp_var.h,v 1.17 1996/02/13 23:44:24 christos Exp $	*/
+ 
+ /*
+@@ -203,6 +203,8 @@
+ 	u_int	t_rcvoopack;		/* out-of-order packets received */
+ 	u_int	t_sndrexmitpack;	/* retransmit packets sent */
+ 	u_int	t_sndzerowin;		/* zero-window updates sent */
++
++	u_int	t_segqlen;		/* segment count in sequencing queue */
+ };
+ 
+ #define	intotcpcb(ip)	((struct tcpcb *)(ip)->inp_ppcb)
+--- a/sys/netinet6/nd6_nbr.c
++++ b/sys/netinet6/nd6_nbr.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: nd6_nbr.c,v 1.165 2025/09/16 09:52:49 florian Exp $	*/
++/*	$OpenBSD: nd6_nbr.c,v 1.165.6.1 2026/11/10 21:54:15 bluhm Exp $	*/
+ /*	$KAME: nd6_nbr.c,v 1.61 2001/02/10 16:06:14 jinmei Exp $	*/
+ 
+ /*
+@@ -1010,7 +1010,7 @@
+ void
+ nd6_dad_starttimer(struct dadq *dp)
+ {
+-	timeout_set_proc(&dp->dad_timer_ch, nd6_dad_timer, dp->dad_ifa);
++	timeout_set_proc(&dp->dad_timer_ch, nd6_dad_timer, dp);
+ 	timeout_add_msec(&dp->dad_timer_ch, RETRANS_TIMER);
+ }
+ 
+@@ -1099,23 +1099,22 @@
+ void
+ nd6_dad_timer(void *arg)
+ {
+-	struct ifaddr *ifa = arg;
++	struct dadq *dp = arg;
++	struct ifaddr *ifa;
+ 	struct in6_ifaddr *ia6;
+ 	struct in6_addr daddr6, taddr6;
+ 	struct ifnet *ifp;
+-	struct dadq *dp;
+ 	char addr[INET6_ADDRSTRLEN];
+ 
+ 	NET_LOCK();
++
++	ifa = dp->dad_ifa;
++	if (nd6_dad_find(ifa) != dp)
++		goto done;
+ 
+ 	ia6 = ifatoia6(ifa);
+ 	taddr6 = ia6->ia_addr.sin6_addr;
+ 	ifp = ifa->ifa_ifp;
+-	dp = nd6_dad_find(ifa);
+-	if (dp == NULL) {
+-		log(LOG_ERR, "%s: DAD structure not found\n", __func__);
+-		goto done;
+-	}
+ 	if (ia6->ia6_flags & IN6_IFF_DUPLICATED) {
+ 		log(LOG_ERR, "%s: called with duplicated address %s(%s)\n",
+ 		    __func__, inet_ntop(AF_INET6, &ia6->ia_addr.sin6_addr,
+--- a/sys/uvm/uvm_io.c
++++ b/sys/uvm/uvm_io.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: uvm_io.c,v 1.31 2026/08/20 02:11:18 dgl Exp $	*/
++/*	$OpenBSD: uvm_io.c,v 1.31.2.1 2026/11/30 14:44:15 bluhm Exp $	*/
+ /*	$NetBSD: uvm_io.c,v 1.12 2000/06/27 17:29:23 mrg Exp $	*/
+ 
+ /*
+@@ -80,7 +80,7 @@
+ 		togo = togo - (endva - VM_MAXUSER_ADDRESS + 1);
+ 	pageoffset = baseva & PAGE_MASK;
+ 	baseva = trunc_page(baseva);
+-	chunksz = min(round_page(togo + pageoffset), MAXBSIZE);
++	chunksz = ulmin(round_page(togo + pageoffset), MAXBSIZE);
+ 	error = 0;
+ 
+ 	extractflags = 0;
+--- a/sys/uvm/uvm_pager.c
++++ b/sys/uvm/uvm_pager.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: uvm_pager.c,v 1.99 2026/07/11 13:13:16 kettenis Exp $	*/
++/*	$OpenBSD: uvm_pager.c,v 1.99.2.1 2026/11/25 13:39:47 bluhm Exp $	*/
+ /*	$NetBSD: uvm_pager.c,v 1.36 2000/11/27 18:26:41 chs Exp $	*/
+ 
+ /*
+@@ -721,7 +721,7 @@
+ 				    pg->offset >> PAGE_SHIFT, 0);
+ 			else
+ 				pg->uanon->an_swslot = 0;
+-		} else {
++		} else if (pg->uobject != NULL || !anon_disposed) {
+ 			/*
+ 			 * The page has been successfully written to swap.
+ 			 * Release it now: mark it PG_RELEASED and let
+--- a/sys/uvm/uvm_vnode.c
++++ b/sys/uvm/uvm_vnode.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: uvm_vnode.c,v 1.151 2025/12/29 16:07:14 mpi Exp $	*/
++/*	$OpenBSD: uvm_vnode.c,v 1.151.4.1 2026/11/10 21:39:15 bluhm Exp $	*/
+ /*	$NetBSD: uvm_vnode.c,v 1.36 2000/11/24 20:34:01 chs Exp $	*/
+ 
+ /*
+@@ -46,6 +46,7 @@
+  */
+ 
+ #include <sys/param.h>
++#include <sys/atomic.h>
+ #include <sys/systm.h>
+ #include <sys/pool.h>
+ #include <sys/proc.h>
+@@ -207,14 +208,12 @@
+ 	if (uvn->u_flags & UVM_VNODE_VALID) {	/* already active? */
+ 
+ 		/* regain vref if we were persisting */
+-		if (uvn->u_obj.uo_refs == 0) {
++		if (atomic_inc_int_nv(&uvn->u_obj.uo_refs) == 1)
+ 			vref(vp);
+-		}
+-		uvn->u_obj.uo_refs++;		/* bump uvn ref! */
+ 	} else {
+ 		/* now set up the uvn. */
+ 		KASSERT(uvn->u_obj.uo_refs == 0);
+-		uvn->u_obj.uo_refs++;
++		atomic_inc_int(&uvn->u_obj.uo_refs);
+ 		uvn->u_flags = UVM_VNODE_VALID|UVM_VNODE_CANPERSIST;
+ 		uvn->u_nio = 0;
+ 		uvn->u_size = used_vnode_size;
+@@ -269,7 +268,7 @@
+ 		panic("uvn_reference: invalid state");
+ 	}
+ #endif
+-	uobj->uo_refs++;
++	atomic_inc_int(&uobj->uo_refs);
+ 	rw_exit(uobj->vmobjlock);
+ }
+ 
+@@ -289,14 +288,14 @@
+ 	struct vnode *vp;
+ 	int oldflags;
+ 
++	KERNEL_LOCK();
+ 	rw_enter(uobj->vmobjlock, RW_WRITE);
+-	uobj->uo_refs--;			/* drop ref! */
+-	if (uobj->uo_refs) {			/* still more refs */
++	if (atomic_dec_int_nv(&uobj->uo_refs) != 0) {
+ 		rw_exit(uobj->vmobjlock);
++		KERNEL_UNLOCK();
+ 		return;
+ 	}
+ 
+-	KERNEL_LOCK();
+ 	/* get other pointers ... */
+ 	uvn = (struct uvm_vnode *) uobj;
+ 	vp = uvn->u_vnode;
+@@ -1355,7 +1354,7 @@
+ 	 * it so that we can call uvn_detach to kill the uvn.
+ 	 */
+ 	vref(vp);			/* seems ok, even with VOP_LOCK */
+-	uvn->u_obj.uo_refs++;		/* value is now 1 */
++	atomic_inc_int(&uvn->u_obj.uo_refs);	/* value is now 1 */
+ 	rw_exit(uobj->vmobjlock);
+ 
+ #ifdef VFSLCKDEBUG
+@@ -1473,11 +1472,11 @@
+ 
+ 		/*
+ 		 * gain reference.   watch out for persisting uvns (need to
+-		 * regain vnode REF).
+-		 */
+-		if (uvn->u_obj.uo_refs == 0)
++		 * regain vnode REF).  uvn_reference() can take another
++		 * reference without the kernel lock.
++		 */
++		if (atomic_inc_int_nv(&uvn->u_obj.uo_refs) == 1)
+ 			vref(vp);
+-		uvn->u_obj.uo_refs++;
+ 
+ 		SIMPLEQ_INSERT_HEAD(&uvn_sync_q, uvn, u_syncq);
+ 	}
+--- a/sys/dev/video.c
++++ b/sys/dev/video.c
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: video.c,v 1.61 2025/04/15 06:44:37 kirill Exp $	*/
++/*	$OpenBSD: video.c,v 1.61.6.1 2026/10/19 12:38:40 bluhm Exp $	*/
+ 
+ /*
+  * Copyright (c) 2008 Robert Nagy <robert@openbsd.org>
+@@ -394,6 +394,8 @@
+ 		}
+ 		error = (sc->hw_if->dqbuf)(sc->hw_hdl,
+ 		    (struct v4l2_buffer *)data);
++		if (error)
++			break;
+ 		if (!atomic_load_int(&video_record_enable))
+ 			bzero(sc->sc_fbuffer_mmap + vb->m.offset, vb->length);
+ 		mtx_enter(&sc->sc_mtx);
+@@ -463,8 +465,7 @@
+ 	sc->sc_vidmode = VIDMODE_MMAP;
+ 
+ 	/* store frame buffer base address for later blanking */
+-	if (off == 0)
+-		sc->sc_fbuffer_mmap = p;
++	sc->sc_fbuffer_mmap = p - off;
+ 
+ 	device_unref(&sc->dev);
+ 	return (pa);
+@@ -472,6 +473,23 @@
+ err:
+ 	device_unref(&sc->dev);
+ 	return (-1);
++}
++
++void
++video_mmap_revoke(caddr_t addr, size_t size)
++{
++	struct vm_page *pg;
++	paddr_t pa;
++	size_t off;
++
++	for (off = 0; off < size; off += PAGE_SIZE) {
++		if (!pmap_extract(pmap_kernel(), (vaddr_t)addr + off, &pa))
++			panic("video_mmap_revoke: invalid page");
++		pg = PHYS_TO_VM_PAGE(pa);
++		if (pg == NULL)
++			panic("video_mmap_revoke: unmanaged page");
++		pmap_page_protect(pg, PROT_NONE);
++	}
+ }
+ 
+ void
+--- a/sys/dev/video_if.h
++++ b/sys/dev/video_if.h
+@@ -1,4 +1,4 @@
+-/*	$OpenBSD: video_if.h,v 1.19 2022/03/21 19:22:40 miod Exp $	*/
++/*	$OpenBSD: video_if.h,v 1.19.20.1 2026/10/19 12:38:40 bluhm Exp $	*/
+ /*
+  * Copyright (c) 2008 Robert Nagy <robert@openbsd.org>
+  * Copyright (c) 2008 Marcus Glocker <mglocker@openbsd.org>
+@@ -69,5 +69,6 @@
+ 
+ struct device  *video_attach_mi(const struct video_hw_if *, void *,
+ 	    struct device *);
++void	video_mmap_revoke(caddr_t, size_t);
+ 
+ #endif /* _SYS_DEV_VIDEO_IF_H */
