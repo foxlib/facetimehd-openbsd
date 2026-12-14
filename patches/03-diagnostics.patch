@@ -1,0 +1,431 @@
+--- a/sys/kern/kern_lock.c
++++ b/sys/kern/kern_lock.c
+@@ -113,6 +113,115 @@
+ 
+ #include <machine/cpu.h>
+ 
++#ifdef FTHD_OWNER182
++#include <sys/proc.h>
++#include <sys/time.h>
++#endif
++
++#ifdef FTHD_OWNER182
++/* A single camera waiter arms the probe. BKL serializes all record writers. */
++static uint64_t fthd_owner181_epoch;
++static uint64_t fthd_owner181_data[52]; /* ABI 8 fields followed by 5 x 3 context words */
++static uint64_t fthd_owner183_ctx[3]; /* comm, wmesg, caller of sleep_finish */
++static uint64_t fthd_owner181_acq, fthd_owner182_acq_pc;
++static unsigned int fthd_owner181_ticket, fthd_owner181_tid;
++void fthd_owner181_begin(uint64_t);
++void fthd_owner181_end(uint64_t *);
++uint64_t fthd_owner183_pack(const char *);
++uint64_t fthd_owner183_token(void);
++void fthd_owner183_sleep(uint64_t, uint64_t, uintptr_t);
++
++/* Eight bytes, low byte first; never retain a pointer to a string. */
++uint64_t
++fthd_owner183_pack(const char *s)
++{
++ uint64_t v=0;
++ unsigned int i;
++ for(i=0;s && i<8 && s[i];i++)
++  v|=(uint64_t)(unsigned char)s[i]<<(8*i);
++ return v;
++}
++
++uint64_t
++fthd_owner183_token(void)
++{
++ if(curproc==NULL || !__mp_lock_held(&kernel_lock,curcpu()) ||
++     fthd_owner181_tid!=(unsigned int)curproc->p_tid ||
++     fthd_owner181_ticket!=kernel_lock.mpl_ticket)
++  return 0;
++ return fthd_owner181_acq;
++}
++
++void
++fthd_owner183_sleep(uint64_t previous, uint64_t wmesg, uintptr_t pc)
++{
++ unsigned long s=intr_disable();
++ uint64_t current=fthd_owner183_token();
++ if(current && current!=previous) {
++  fthd_owner183_ctx[1]=wmesg;
++  fthd_owner183_ctx[2]=pc-(uintptr_t)&__mp_lock;
++ }
++ intr_restore(s);
++}
++
++static uint64_t
++fthd_owner181_time(void)
++{
++ struct timespec t;
++ nanouptime(&t);
++ return (uint64_t)t.tv_sec*1000000000ULL+(uint64_t)t.tv_nsec;
++}
++
++void
++fthd_owner181_begin(uint64_t epoch)
++{
++ memset(fthd_owner181_data,0,sizeof(fthd_owner181_data));
++ __atomic_store_n(&fthd_owner181_epoch,epoch,__ATOMIC_RELEASE);
++}
++
++void
++fthd_owner181_end(uint64_t *out)
++{
++ /* The camera owns BKL now, so no release recorder can still be writing. */
++ __atomic_store_n(&fthd_owner181_epoch,0,__ATOMIC_RELEASE);
++ memcpy(out,fthd_owner181_data,sizeof(fthd_owner181_data));
++}
++
++static void
++fthd_owner181_release(unsigned int ticket, uint64_t pc)
++{
++ uint64_t epoch=__atomic_load_n(&fthd_owner181_epoch,__ATOMIC_ACQUIRE);
++ uint64_t end, overlap, row[7], n;
++ int known;
++ if(!epoch)return;
++ end=fthd_owner181_time();
++ if(end<epoch)return;
++ known=fthd_owner181_ticket==ticket &&
++     fthd_owner181_acq!=0 && fthd_owner181_acq<=end;
++ row[0]=known?fthd_owner181_acq:0;
++ row[1]=end;
++ row[2]=cpu_number();
++ row[3]=known?fthd_owner181_tid:0;
++ row[4]=curproc?(unsigned int)curproc->p_tid:0;
++ row[5]=known?fthd_owner182_acq_pc:0;
++ row[6]=pc;
++ overlap=end-((known && row[0]>epoch)?row[0]:epoch);
++ n=fthd_owner181_data[0]++;
++ if(n<4) {
++  memcpy(&fthd_owner181_data[2+7*n],row,sizeof(row));
++  if(known)memcpy(&fthd_owner181_data[37+3*n],fthd_owner183_ctx,
++      sizeof(fthd_owner183_ctx));
++ }
++ if(n==0 || overlap>fthd_owner181_data[1]) {
++  fthd_owner181_data[1]=overlap;
++  memcpy(&fthd_owner181_data[30],row,sizeof(row));
++  if(known)memcpy(&fthd_owner181_data[49],fthd_owner183_ctx,
++      sizeof(fthd_owner183_ctx));
++  else memset(&fthd_owner181_data[49],0,sizeof(fthd_owner183_ctx));
++ }
++}
++#endif
++
+ void
+ ___mp_lock_init(struct __mp_lock *mpl, const struct lock_type *type)
+ {
+@@ -172,6 +281,22 @@
+ 
+ 	__mp_lock_spin(mpl, cpu->mplc_ticket);
+ 	membar_enter_after_atomic();
++#ifdef FTHD_OWNER182
++ if(mpl==&kernel_lock) {
++  s=intr_disable();
++  if(cpu->mplc_depth==1) {
++   fthd_owner181_acq=fthd_owner181_time();
++   fthd_owner181_ticket=cpu->mplc_ticket;
++   fthd_owner181_tid=curproc?(unsigned int)curproc->p_tid:0;
++   fthd_owner183_ctx[0]=curproc && curproc->p_p?
++       fthd_owner183_pack(curproc->p_p->ps_comm):0;
++   fthd_owner183_ctx[1]=fthd_owner183_ctx[2]=0;
++   fthd_owner182_acq_pc=(uintptr_t)__builtin_return_address(0)-
++       (uintptr_t)&__mp_lock;
++  }
++  intr_restore(s);
++ }
++#endif
+ 
+ 	WITNESS_LOCK(&mpl->mpl_lock_obj, LOP_EXCLUSIVE);
+ }
+@@ -193,6 +318,10 @@
+ 
+ 	s = intr_disable();
+ 	if (--cpu->mplc_depth == 0) {
++#ifdef FTHD_OWNER182
++  if(mpl==&kernel_lock)fthd_owner181_release(cpu->mplc_ticket,
++      (uintptr_t)__builtin_return_address(0)-(uintptr_t)&__mp_lock);
++#endif
+ 		membar_exit();
+ 		mpl->mpl_ticket++;
+ 	}
+@@ -215,6 +344,10 @@
+ 	for (i = 0; i < rv; i++)
+ 		WITNESS_UNLOCK(&mpl->mpl_lock_obj, LOP_EXCLUSIVE);
+ #endif
++#ifdef FTHD_OWNER182
++ if(mpl==&kernel_lock)fthd_owner181_release(cpu->mplc_ticket,
++      (uintptr_t)__builtin_return_address(0)-(uintptr_t)&__mp_lock);
++#endif
+ 	cpu->mplc_depth = 0;
+ 	membar_exit();
+ 	mpl->mpl_ticket++;
+--- a/sys/kern/kern_synch.c
++++ b/sys/kern/kern_synch.c
+@@ -44,6 +44,9 @@
+ #include <sys/signalvar.h>
+ #include <sys/sched.h>
+ #include <sys/timeout.h>
++#ifdef FTHD_SCHED180
++#include <sys/time.h>
++#endif
+ #include <sys/mount.h>
+ #include <sys/syscallargs.h>
+ #include <sys/refcnt.h>
+@@ -64,6 +67,79 @@
+ 
+ int	sleep_signal_check(struct proc *, int);
+ 
++#ifdef FTHD_SCHED180
++/* Single diagnostic client. Registration and matching are under SCHED_LOCK. */
++static struct proc *fthd_trace179_proc;
++static const volatile void *fthd_trace179_chan;
++static uint64_t *fthd_trace179_data;
++
++void fthd_bkl180(struct proc *, unsigned int);
++#ifdef FTHD_OWNER182
++void fthd_owner181_begin(uint64_t);
++void fthd_owner181_end(uint64_t *);
++uint64_t fthd_owner183_pack(const char *);
++uint64_t fthd_owner183_token(void);
++void fthd_owner183_sleep(uint64_t, uint64_t, uintptr_t);
++#endif
++int fthd_msleep179(const volatile void *, struct mutex *, int,
++    const char *, uint64_t, uint64_t *);
++
++static uint64_t
++fthd_schedtime179(void)
++{
++ struct timespec t;
++ nanouptime(&t);
++ return (uint64_t)t.tv_sec*1000000000ULL+(uint64_t)t.tv_nsec;
++}
++
++/* Only the registered thread writes its own BKL timestamps. */
++void
++fthd_bkl180(struct proc *p, unsigned int after)
++{
++ if(p==__atomic_load_n(&fthd_trace179_proc,__ATOMIC_ACQUIRE)) {
++#ifdef FTHD_OWNER182
++  if(after) {
++   fthd_trace179_data[6]=fthd_schedtime179();
++   fthd_owner181_end(&fthd_trace179_data[7]);
++  } else {
++   fthd_trace179_data[5]=fthd_schedtime179();
++   fthd_owner181_begin(fthd_trace179_data[5]);
++  }
++#else
++  fthd_trace179_data[after?6:5]=fthd_schedtime179();
++#endif
++ }
++}
++
++int
++fthd_msleep179(const volatile void *ident, struct mutex *mtx, int priority,
++    const char *wmesg, uint64_t nsecs, uint64_t *data)
++{
++ int error;
++#ifdef FTHD_OWNER182
++ memset(data,0,59*sizeof(*data));
++#else
++ memset(data,0,7*sizeof(*data));
++#endif
++ SCHED_LOCK();
++ if(fthd_trace179_proc!=NULL) {
++  SCHED_UNLOCK();
++  return msleep_nsec(ident,mtx,priority,wmesg,nsecs);
++ }
++ fthd_trace179_chan=ident;
++ fthd_trace179_data=data;
++ __atomic_store_n(&fthd_trace179_proc,curproc,__ATOMIC_RELEASE);
++ SCHED_UNLOCK();
++ error=msleep_nsec(ident,mtx,priority,wmesg,nsecs);
++ SCHED_LOCK();
++ __atomic_store_n(&fthd_trace179_proc,NULL,__ATOMIC_RELEASE);
++ fthd_trace179_chan=NULL;
++ fthd_trace179_data=NULL;
++ SCHED_UNLOCK();
++ return error;
++}
++#endif
++
+ /*
+  * We're only looking at 7 bits of the address; everything is
+  * aligned to 4, lots of things are aligned to greater powers
+@@ -218,6 +294,7 @@
+ 	/* signal may stop the process, release mutex before that */
+ 	error = sleep_finish(nsecs, 1);
+ 
++
+ 	if ((priority & PNORELOCK) == 0)
+ 		mtx_enter(mtx);
+ 
+@@ -321,6 +398,9 @@
+ {
+ 	struct proc *p = curproc;
+ 	int catch, error = 0, error1 = 0;
++#ifdef FTHD_SCHED180
++ uint64_t *trace179=NULL;
++#endif
+ 
+ #ifdef DIAGNOSTIC
+ 	if (nsecs == 0) {
+@@ -344,6 +424,11 @@
+ 	}
+ 
+ 	SCHED_LOCK();
++#ifdef FTHD_SCHED180
++ if(p==fthd_trace179_proc &&
++     (p->p_wchan==fthd_trace179_chan || p->p_wchan==NULL))
++  trace179=fthd_trace179_data;
++#endif
+ 	/*
+ 	 * A few checks need to happen before going to sleep:
+ 	 * - If the wakeup happens while going to sleep, p->p_wchan
+@@ -364,8 +449,20 @@
+ 
+ 	if (do_sleep) {
+ 		KASSERT(p->p_stat == SSLEEP || p->p_stat == SSTOP);
++#ifdef FTHD_OWNER182
++  uint64_t token183=fthd_owner183_token();
++  uint64_t wmesg183=fthd_owner183_pack(p->p_wmesg);
++#endif
+ 		p->p_ru.ru_nvcsw++;
+ 		mi_switch();
++#ifdef FTHD_OWNER182
++  if(token183)
++   fthd_owner183_sleep(token183,wmesg183,
++       (uintptr_t)__builtin_return_address(0));
++#endif
++#ifdef FTHD_SCHED180
++  if(trace179)trace179[2]=fthd_schedtime179();
++#endif
+ 	} else {
+ 		KASSERT(p->p_stat == SONPROC || p->p_stat == SSLEEP);
+ 		p->p_stat = SONPROC;
+@@ -431,6 +528,10 @@
+ 	if (error == 0 && error1 != 0)
+ 		error = error1;
+ 
++#ifdef FTHD_SCHED180
++ if(trace179)trace179[3]=fthd_schedtime179();
++#endif
++
+ 	return error;
+ }
+ 
+@@ -514,8 +615,17 @@
+ 			panic("thread %d p_stat is %d", p->p_tid, p->p_stat);
+ #endif
+ 		unsleep(p);
+-		if (p->p_stat == SSLEEP)
++		if (p->p_stat == SSLEEP) {
++#ifdef FTHD_SCHED180
++   uint64_t *trace179=p==fthd_trace179_proc?fthd_trace179_data:NULL;
++   int early179=trace179 && ISSET(p->p_flag,P_INSCHED);
++   if(trace179){trace179[0]=fthd_schedtime179();trace179[4]=2;}
++#endif
+ 			setrunnable(p);
++#ifdef FTHD_SCHED180
++   if(trace179 && !early179)trace179[1]=fthd_schedtime179();
++#endif
++  }
+ 	}
+ 
+ 	return awakened;
+@@ -599,8 +709,18 @@
+ 		TAILQ_REMOVE(&wakeq, p, p_runq);
+ 		TRACEPOINT(sched, unsleep, p->p_tid + THREAD_PID_OFFSET,
+ 		    p->p_p->ps_pid);
+-		if (p->p_stat == SSLEEP)
++		if (p->p_stat == SSLEEP) {
++#ifdef FTHD_SCHED180
++   uint64_t *trace179=p==fthd_trace179_proc && ident==fthd_trace179_chan ?
++       fthd_trace179_data:NULL;
++   int early179=trace179 && ISSET(p->p_flag,P_INSCHED);
++   if(trace179){trace179[0]=fthd_schedtime179();trace179[4]=1;}
++#endif
+ 			setrunnable(p);
++#ifdef FTHD_SCHED180
++   if(trace179 && !early179)trace179[1]=fthd_schedtime179();
++#endif
++  }
+ 	}
+ 	SCHED_UNLOCK();
+ }
+--- a/sys/kern/kern_sysctl.c
++++ b/sys/kern/kern_sysctl.c
+@@ -841,6 +841,9 @@
+ 	{HW_POWER, &hw_power, SYSCTL_INT_READONLY},
+ };
+ 
++int (*fthd_export105_hook)(int *, u_int, void *, size_t *, void *, size_t);
++int (*fthd_control110_hook)(int *, u_int, void *, size_t *, void *, size_t);
++
+ int
+ hw_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp,
+     size_t newlen, struct proc *p)
+@@ -848,6 +851,41 @@
+ 	extern char machine[], cpu_model[];
+ 	int err;
+ 
++ /* Separate root-only one-shot control. Hold kernel lock like other
++  * hw_sysctl_locked operations; driver never runs capture in this call. */
++ if (namelen && name[0] == 0x4649) {
++  size_t savelen = *oldlenp;
++  if ((err = suser(p)) != 0) return err;
++  if (namelen != 2) return EINVAL;
++  if ((err = sysctl_vslock(oldp, savelen)) != 0) return err;
++  if (!fthd_control110_hook) err = ENXIO;
++  else err = fthd_control110_hook(name+1, namelen-1, oldp, oldlenp, newp, newlen);
++  sysctl_vsunlock(oldp, savelen);
++  return err;
++ }
++
++ /* Private diagnostic endpoint. Deny writes and unprivileged reads,
++  * including size queries, before invoking the driver hook. */
++ if (namelen && name[0] == 0x4648) {
++  size_t savelen = *oldlenp;
++  if (newp || newlen) return EPERM;
++  if ((err = suser(p)) != 0) return err;
++  if (namelen != 2) return EINVAL;
++  /* CTL_HW is entered without BKL. Match the control endpoint: wire
++   * the original user range and hold BKL through hook/refcount/copyout.
++   * Hook presence must be checked AFTER acquiring the lock.
++   */
++  if ((err = sysctl_vslock(oldp, savelen)) != 0) return err;
++  if (!fthd_export105_hook) err = ENXIO;
++  else {
++   membar_consumer();
++   err = fthd_export105_hook(name+1, namelen-1, oldp, oldlenp, NULL, 0);
++  }
++  sysctl_vsunlock(oldp, savelen);
++  return err;
++ }
++
++
+ 	/*
+ 	 * all sysctl names at this level except sensors and battery
+ 	 * are terminal
+--- a/sys/kern/sched_bsd.c
++++ b/sys/kern/sched_bsd.c
+@@ -439,9 +439,18 @@
+ 	 * released the scheduler lock to avoid deadlock, and before
+ 	 * we reacquire the interlock and the scheduler lock.
+ 	 */
++#ifdef FTHD_SCHED180
++	if (hold_count) {
++		extern void fthd_bkl180(struct proc *, unsigned int);
++		fthd_bkl180(p, 0);
++		__mp_acquire_count(&kernel_lock, hold_count);
++		fthd_bkl180(p, 1);
++	}
++#else
+ 	if (hold_count)
+ 		__mp_acquire_count(&kernel_lock, hold_count);
+ #endif
++#endif
+ }
+ 
+ /*
