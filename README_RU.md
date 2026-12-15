@@ -207,7 +207,7 @@ sh "$HOME/MyDriver/activate.sh" --restore
 Если выполнены все этапы сборки и установки нового ядра и каталог сборки вам не нужен, удалите его командой
 
 ```sh
-rm -rf "$HOME/MyDriver/activate.sh"
+rm -rf "$HOME/MyDriver"
 ```
 
 ## Обновления и лицензия
