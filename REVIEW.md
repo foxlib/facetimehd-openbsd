@@ -55,7 +55,3 @@ at facetimehd.c line 9874. It does not advertise SUPPORTS_ORPHANED_BUFS.
 Preserve that distinction in user-facing claims.
 
 ## Distribution changes and remaining review
-
-The 14 December 2026 source package replaces only lines 1–9 of the frozen driver with licensing and attribution comments. All subsequent bytes match. Patch 08 and both manifests carry the new source digest. See [PROVENANCE.md](PROVENANCE.md) and [NOTICES.md](NOTICES.md). The public package has not yet been booted independently.
-
-Review the diagnostic HW sysctl branches 0x4648 and 0x4649, their write controls, FTHD_SCHED180 and FTHD_OWNER182. Patch 06 retains a VMM55 wakeup diagnostic. The profile preserves them for comparison. Test legacy video devices and check for later stable fixes before considering regular use.
