@@ -82,7 +82,7 @@ doas sha256 /bsd.fthd-reads3
 doas shutdown -hp now
 ```
 
-Включите компьютер. В приглашении OpenBSD `boot>` введите команду без самого приглашения.
+Включите компьютер. В приглашении OpenBSD `boot>` введите команду
 
 ```text
 boot /bsd.fthd-reads3
