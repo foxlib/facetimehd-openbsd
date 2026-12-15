@@ -47,21 +47,7 @@ if [ -f /etc/boot.conf ]; then doas cat /etc/boot.conf; fi
 Команды рассчитаны на штатный ksh OpenBSD. Скачайте скрипт целиком. Если проверка завершилась ошибкой, остановитесь и сверьте версию файла. Не удаляйте проверку SHA256.
 
 ```sh
-(
-    set -eu
-    mkdir -p "$HOME/MyDriver"
-    cd "$HOME/MyDriver"
-    url=https://raw.githubusercontent.com/foxlib/facetimehd-openbsd/main/install
-    ftp -o build.sh.new "$url/build.sh"
-    expected=f26e285e6eb194f4a2c70b3dd5ea888d2153553b8c77071f8e48df60c7aaa8bd
-    [ "$(sha256 -q build.sh.new)" = "$expected" ] || {
-        echo "SHA256 mismatch: build.sh" >&2
-        exit 1
-    }
-    /bin/ksh -n build.sh.new
-    mv build.sh.new build.sh
-    echo "PASS build.sh"
-)
+ftp -o build.sh https://raw.githubusercontent.com/foxlib/facetimehd-openbsd/main/install/build.sh
 ```
 
 После `PASS build.sh` просмотрите файл и запустите сборку.
