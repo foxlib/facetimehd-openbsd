@@ -142,7 +142,7 @@ doas sysctl kern.video.record=1
 Скачайте второй скрипт activate.sh.
 
 ```sh
-    ftp -o activate.sh https://raw.githubusercontent.com/foxlib/facetimehd-openbsd/main/install/activate.sh
+    ftp -o "$HOME/MyDriver/activate.sh" https://raw.githubusercontent.com/foxlib/facetimehd-openbsd/main/install/activate.sh
 ```
 
 После `PASS activate.sh` выполните проверку. Оба режима только читают данные.
