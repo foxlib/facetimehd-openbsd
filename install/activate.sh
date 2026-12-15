@@ -1,107 +1,263 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Switch only after a successful manual boot and hardware test.
-set -eu
-PATH=/bin:/sbin:/usr/bin:/usr/sbin
-export PATH
-unset CDPATH ENV
-fail() { echo "ERROR: $*" >&2; exit 1; }
-[ "$(uname -s)" = OpenBSD ] && [ "$(uname -r)" = 8.0 ] &&
-    [ "$(machine)" = amd64 ] || fail "Requires OpenBSD 8.0 amd64"
-[ "$#" -le 1 ] || fail "Usage: sh activate.sh [--restore]"
-case "${1:-}" in
-'')
-    mode=activate
-    work=$(cat "$HOME/MyDriver/last-build")
-    case "$work" in "$HOME"/MyDriver/build.????????) ;; *) fail "Unknown build path";; esac
-    sum=$(cat "$work/kernel.sha256")
-    [ "$(sha256 -q "$work/FTHD38READS3/bsd")" = "$sum" ] || fail "Build digest mismatch"
-    version=$(sysctl -n kern.version)
-    case "$version" in
-    *"(FTHD38READS3)"*":$work/FTHD38READS3") ;;
-    *) fail "Boot the newly built kernel first: boot /bsd.fthd-reads3";;
-    esac
-    echo "Will save /bsd as /bsd.old and make /bsd.fthd-reads3 the default."
-    ;;
---restore)
-    mode=restore
-    sum=-
-    echo "Will restore the saved /bsd.old to /bsd."
-    ;;
-*) fail "Usage: sh activate.sh [--restore]";;
-esac
-doas /bin/sh -s -- "$mode" "$sum" <<'ROOT'
+# OpenBSD 8.0 amd64, foxlib/facetimehd-openbsd, READS3.
+# Run from a trusted local copy as the owner of the build.
 set -eu
 umask 077
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
-export PATH
+LC_ALL=C
+export PATH LC_ALL
+unset CDPATH ENV
 die() { echo "ERROR: $*" >&2; exit 1; }
-regular() {
-    [ -f "$1" ] && [ -s "$1" ] && [ ! -L "$1" ] &&
-        [ "$(stat -f %u "$1")" = 0 ] || die "Expected a root-owned regular file: $1"
+usage() {
+    echo "Usage: sh activate.sh [--status | --check | --activate [--switch-image] | --restore]"
 }
-mode=$1
+exists() { [ -e "$1" ] || [ -L "$1" ]; }
+regular() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -f %u "$1")" = 0 ] ||
+        die "Expected root-owned regular file: $1"
+}
+kernel() { regular "$1"; [ -s "$1" ] || die "Empty kernel: $1"; }
+digest() { sha256 -q "$1"; }
+same() { [ "$(digest "$1")" = "$2" ] || die "SHA256 mismatch: $1"; }
+valid() {
+    case "$1" in *[!0-9a-f]*) die "Invalid SHA256";; esac
+    [ "${#1}" = 64 ] || die "Invalid SHA256 length"
+}
+case ${1:-} in -h|--help) usage; exit 0;; esac
+[ "$(uname -s)" = OpenBSD ] && [ "$(uname -r)" = 8.0 ] &&
+    [ "$(machine)" = amd64 ] || die "Requires OpenBSD 8.0 amd64"
+
+# No data from HOME is read as root. Never evaluate a saved path as code.
+if [ "$(id -u)" != 0 ]; then
+    mode=${1:-"--check"}
+    switch=no
+    if [ "$#" -eq 2 ] && [ "$mode" = --activate ] && [ "$2" = --switch-image ]; then
+        switch=yes
+    elif [ "$#" -gt 1 ]; then usage; exit 2; fi
+    sum=-
+    case "$mode" in
+    --activate|--check)
+        work=$(cat "$HOME/MyDriver/last-build")
+        case "$work" in "$HOME"/MyDriver/build.????????) ;; *) die "Unexpected last-build path";; esac
+        sum=$(cat "$work/kernel.sha256")
+        valid "$sum"
+        same "$work/FTHD38READS3/bsd" "$sum"
+        version=$(sysctl -n kern.version)
+        case "$version" in
+        *"(FTHD38READS3)"*":$work/FTHD38READS3") ;;
+        *) die "First boot the matching build: boot /bsd.fthd-reads3";;
+        esac
+        ;;
+    --status|--restore) ;;
+    *) usage; exit 2;;
+    esac
+    case "$0" in /*) script=$0;; *) script=$PWD/$0;; esac
+    exec doas /bin/sh "$script" --internal "$mode" "$switch" "$sum"
+fi
+[ "$#" = 4 ] && [ "$1" = --internal ] || die "Run as the build user without doas."
+mode=$2
+switch=$3
+expected=$4
+case "$mode" in --status|--check|--activate|--restore) ;; *) exit 2;; esac
 trial=/bsd.fthd-reads3
+primary=/bsd
 old=/bsd.old
-record=/var/db/fthd-reads3.rollback
+conf=/etc/boot.conf
+state=/.fthd-reads3-backup
 lock=/.fthd-switch.lock
+legacy=/var/db/fthd-stale.rollback
+classic=/var/db/fthd-reads3.rollback
+confhash() {
+    if exists "$conf"; then regular "$conf"; digest "$conf"; else echo absent; fi
+}
+# Recognize only simple local images. Never discard other boot commands.
+parse_conf() {
+    if ! exists "$conf"; then echo /bsd; return; fi
+    regular "$conf"
+    awk '
+    BEGIN { image="/bsd" }
+    NF==0 || $1 ~ /^#/ { next }
+    immediate { bad=1; next }
+    $1=="boot" && (NF==1 || (NF==2 && ($2=="bsd" || $2=="/bsd"))) {
+        if (image!="/bsd") bad=1
+        immediate=1
+        next
+    }
+    $1=="set" && $2=="timeout" && NF==3 && $3~/^[0-9]+$/ && $3+0>0 && !timeout++ { next }
+    $1=="set" && $2=="image" && NF==3 && !images++ &&
+      $3 ~ /^\/?bsd([.][A-Za-z0-9_.-]+)?$/ {
+        image=($3 ~ /^\// ? $3 : "/" $3)
+        next
+    }
+    { bad=1 }
+    END { if (bad) exit 1; print image }
+    ' "$conf" || die "Manual review of $conf required. No automatic editing of boot commands, devices or flags."
+}
+show_status() {
+    sysctl kern.version
+    for path in "$primary" "$old" "$trial" "$conf"; do
+        if exists "$path"; then regular "$path"; sha256 "$path"; else echo "Absent: $path"; fi
+    done
+    if exists "$conf"; then cat "$conf"; else echo "Default image /bsd"; fi
+    if exists "$state"; then
+        echo "Backup: $state"
+        regular "$state/record"
+        cat "$state/record"
+    else
+        for path in "$legacy" "$classic"; do
+            if exists "$path"; then echo "Legacy record: $path"; fi
+        done
+    fi
+    if exists "$lock"; then echo "Inspect switch lock: $lock"; fi
+    df -h /
+}
+if [ "$mode" = --status ]; then show_status; exit 0; fi
+kernel "$primary"
+current=$(digest "$primary")
+before=$(confhash)
+if [ "$mode" != --restore ]; then
+    valid "$expected"
+    kernel "$trial"
+    same "$trial" "$expected"
+    if [ "$current" = "$expected" ]; then
+        echo "Already installed. No backup or configuration changed. See --status."
+        exit 0
+    fi
+    if exists "$lock"; then die "Inspect switch lock: $lock"; fi
+    if exists "$state"; then die "Existing rollback data in $state. Review --status first."; fi
+    if exists "$old"; then kernel "$old"; fi
+    image=$(parse_conf)
+    if exists "$conf" && grep -Eq '^[[:space:]]*boot([[:space:]]|$)' "$conf"; then
+        echo "Immediate boot. Hold Control as the OpenBSD loader starts to get the prompt."
+    fi
+    policy=keep
+    if [ "$image" != /bsd ]; then
+        if exists "$image"; then
+            kernel "$image"
+            case "$image" in /bsd.old|/bsd.booted) die "Reserved boot image $image. Review manually.";; esac
+            policy=custom
+            echo "Existing configured image $image. Use --activate --switch-image to select /bsd."
+            if [ "$mode" = --activate ] && [ "$switch" != yes ]; then die "Image change not requested."; fi
+        else
+            policy=stale
+            echo "Missing image $image. Will select /bsd and keep that correction on rollback."
+        fi
+    fi
+    needed=$(( ( $(stat -f %z "$primary") + $(stat -f %z "$trial") ) / 1024 + 8192 ))
+    avail=$(df -k / | awk 'END {print $4}')
+    echo "Root free: $avail KiB. Required with margin: $needed KiB."
+    [ "$avail" -ge "$needed" ] || die "Insufficient space on /"
+    echo "/bsd -> /bsd.old: $current"
+    echo "$trial -> /bsd: $expected"
+    echo "Boot image: $image. Policy: $policy."
+    if [ "$mode" = --check ]; then echo "PASS: read-only check. No changes."; exit 0; fi
+fi
+
 mkdir "$lock" || die "Switch locked. Inspect $lock"
 trap 'rm -rf "$lock"' EXIT
 trap 'exit 1' HUP INT TERM
-regular /bsd
-current=$(sha256 -q /bsd)
-if [ "$mode" = activate ]; then
-    regular "$trial"
-    next=$(sha256 -q "$trial")
-    [ "$next" = "$2" ] || die "The separate kernel differs from the build."
-    [ "$current" != "$next" ] || die "Already installed. Backup unchanged."
-    if [ -f /etc/boot.conf ] && grep -Eq '^[[:space:]]*(boot|set[[:space:]]+image)' /etc/boot.conf; then
-        die "Check explicit boot directives in /etc/boot.conf. No kernel changed."
+check_inputs() {
+    same "$primary" "$current"
+    [ "$(confhash)" = "$before" ] || die "$conf changed. Stop."
+}
+stage() {
+    install -o root -g wheel -m 600 "$1" "$lock/$2"
+    same "$lock/$2" "$3"
+}
+check_inputs
+if [ "$mode" = --activate ]; then
+    if exists "$state"; then die "Backup exists"; fi
+    stage "$trial" next "$expected"
+    stage "$primary" saved "$current"
+    mkdir "$lock/state"
+    after=$before
+    if [ "$before" != absent ]; then
+        cp -p "$conf" "$lock/state/boot.conf"
+        same "$lock/state/boot.conf" "$before"
     fi
-    if [ -e "$old" ] || [ -L "$old" ]; then regular "$old"; fi
-    if [ -e "$record" ] || [ -L "$record" ]; then regular "$record"; fi
-    source=$trial
-else
-    regular "$record"
-    regular "$old"
-    read -r installed saved < "$record"
-    next=$(sha256 -q "$old")
-    [ "$next" = "$saved" ] || die "Backup changed. No replacement."
-    [ "$current" = "$installed" ] || die "/bsd changed since activation. Check for OS updates."
-    source=$old
-fi
-# All kernel renames remain on the root filesystem. A failed copy cannot
-# truncate /bsd. Keep the old default in place until the final rename.
-install -o root -g wheel -m 600 "$source" "$lock/next"
-[ "$(sha256 -q "$lock/next")" = "$next" ] || die "Staging failed"
-if [ "$mode" = activate ]; then
-    install -o root -g wheel -m 600 /bsd "$lock/saved"
-    [ "$(sha256 -q "$lock/saved")" = "$current" ] || die "Backup mismatch"
-    if [ -e "$old" ]; then
-        prior=/bsd.old.$(date +%Y%m%d-%H%M%S).$$
-        [ ! -e "$prior" ] && [ ! -L "$prior" ] || die "Backup name collision"
-        ln "$old" "$prior"
-        echo "Earlier /bsd.old preserved as $prior"
+    if [ "$policy" != keep ]; then
+        cp -p "$conf" "$lock/config"
+        awk '$1=="set" && $2=="image" {print "set image /bsd"; next} {print}' "$conf" > "$lock/config"
+        after=$(digest "$lock/config")
     fi
+    if exists "$old"; then
+        kernel "$old"
+        ln "$old" "$lock/state/prior.old"
+        echo "Pre-existing /bsd.old will be retained in $state/prior.old"
+    fi
+    printf '%s %s %s %s %s %s\n' "$expected" "$current" "$before" "$after" "$policy" "$image" > "$lock/state/record"
+    check_inputs
+    if [ "$policy" = stale ] && exists "$image"; then die "Configured image reappeared."; fi
+    if [ "$policy" = custom ]; then kernel "$image"; fi
+    mv "$lock/state" "$state"
     mv -f "$lock/saved" "$old"
-    [ "$(sha256 -q "$old")" = "$current" ] || die "Backup verification failed"
-    sha256 "$old"
-    printf '%s %s\n' "$next" "$current" > "$lock/record"
-    install -o root -g wheel -m 600 "$lock/record" "$record"
-    cmp "$lock/record" "$record"
+    same "$old" "$current"
     sync
-fi
-[ "$(sha256 -q /bsd)" = "$current" ] || die "/bsd changed during operation"
-mv -f "$lock/next" /bsd
-sync
-[ "$(sha256 -q /bsd)" = "$next" ] || die "Check /bsd. At boot> enter: boot /bsd.old"
-sha256 /bsd
-if [ "$mode" = activate ]; then
-    echo "Default kernel installed. To boot your previous kernel enter: boot /bsd.old"
-    echo "Permanent rollback: sh activate.sh --restore"
-    echo "Keep the backup. Recheck after syspatch or an OS upgrade."
+    check_inputs
+    # Install the kernel first. An interrupted image change can be rolled back.
+    mv -f "$lock/next" "$primary"
+    sync
+    same "$primary" "$expected"
+    if [ "$policy" != keep ]; then
+        [ "$(confhash)" = "$before" ] || die "Kernel installed, boot.conf changed externally."
+        mv -f "$lock/config" "$conf"
+        sync
+    fi
+    [ "$(confhash)" = "$after" ] || die "Check $conf"
+    echo "PASS: /bsd installed. Emergency boot: boot /bsd.old"
+    echo "Rollback: sh activate.sh --restore"
 else
-    echo "Previous default restored. /bsd.old and /bsd.fthd-reads3 retained."
+    kernel "$old"
+    policy=keep
+    origin=$state
+    if exists "$state"; then
+        [ -d "$state" ] && [ ! -L "$state" ] || die "Invalid backup directory"
+        regular "$state/record"
+        read -r installed saved initial configured policy image < "$state/record"
+        case "$policy" in keep|custom|stale) ;; *) die "Unknown rollback policy";; esac
+        [ "$before" = "$configured" ] || [ "$before" = "$initial" ] || die "boot.conf edited since activation"
+    elif exists "$legacy"; then
+        origin=$legacy
+        regular "$origin"
+        read -r installed saved initial configured < "$origin"
+        [ "$before" = "$configured" ] || die "Legacy boot.conf changed"
+        [ "$(parse_conf)" = /bsd ] || die "Expected /bsd"
+    elif exists "$classic"; then
+        origin=$classic
+        regular "$origin"
+        read -r installed saved < "$origin"
+        [ "$(parse_conf)" = /bsd ] || die "Expected /bsd"
+    else die "No rollback record. Inspect --status."; fi
+    valid "$installed"
+    valid "$saved"
+    [ "$current" = "$installed" ] || die "/bsd changed. Check syspatch or upgrades before recovery."
+    same "$old" "$saved"
+    stage "$old" next "$saved"
+    restore_conf=no
+    if [ "$policy" = custom ]; then
+        kernel "$image"
+        regular "$state/boot.conf"
+        cp -p "$state/boot.conf" "$lock/config"
+        same "$lock/config" "$initial"
+        restore_conf=yes
+    elif [ "$policy" = stale ] && [ "$before" != "$configured" ]; then
+        regular "$state/boot.conf"
+        cp -p "$state/boot.conf" "$lock/config"
+        awk '$1=="set" && $2=="image" {print "set image /bsd"; next} {print}' "$state/boot.conf" > "$lock/config"
+        same "$lock/config" "$configured"
+        restore_conf=yes
+    fi
+    archive=$origin.restored.$(date +%Y%m%d-%H%M%S).$$
+    if exists "$archive"; then die "Archive name collision"; fi
+    check_inputs
+    if [ "$restore_conf" = yes ]; then mv -f "$lock/config" "$conf"; sync; fi
+    mv -f "$lock/next" "$primary"
+    sync
+    same "$primary" "$saved"
+    mv "$origin" "$archive"
+    echo "PASS: saved /bsd restored. Rollback data: $archive"
 fi
-echo "Save your work. Shut down with: doas shutdown -hp now"
-ROOT
+sha256 "$primary" "$old"
+if exists "$conf"; then cat "$conf"; fi
+echo "Save your work, then run: doas shutdown -hp now"
