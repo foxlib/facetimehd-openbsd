@@ -10,19 +10,9 @@
 | Local firmware.bin | e3e6034a67dfdaa27672dd547698bbc5b33f47f1fc7f5572a2fb68ea09d32d3d |
 | Local 1871_01XX.dat | bf36fbde0668ab7e44368b584f9fa64b5945b01003d04c6e3c6f22c0be0fd5f3 |
 
-Frozen driver Git blob ID is 7444b77757b4e61c49dc34079a42dc53cff4cb2b.
-The standalone copy is compared with the installed source during patching.
-Before the GPL header update, the original and regrouped series were applied to separate copies of
-the release sys tree on Linux. Recursive comparison found identical results.
-All 58 release and final path records matched TREE.tsv. The build wrapper
-also saves the 19-session runner. Native build and hardware results in
-TESTING.md belong to the original series. Verify the final packaging on
-OpenBSD before tagging it.
-
 ## Patch order
 
 Apply all eight in numerical order to reproduce the test profile.
-These are review groups. Independent builds of subsets remain untested.
 
 | Patch | Paths | Purpose and review scope |
 | --- | ---: | --- |
@@ -34,12 +24,6 @@ These are review groups. Independent builds of subsets remain untested.
 | 06 | 12 | A1398 ACPI, suspend, clock, TSC, timecounter and VMM changes. Retain for reproduction. Compare boot and S3 separately before claiming necessity. |
 | 07 | 1 | S206LAT75FNSTABLE.MP includes GENERIC.MP, PCI flags 0x67, video attachment and experimental options. |
 | 08 | 1 | Full facetimehd.c including ISP startup, capture, MMAP objects, read restart, close and resume. |
-
-Two paths in 02 also occur in 01. TREE.tsv covers 55 edited and three
-new files. A dash denotes absent revision metadata or a new file.
-stable-inputs.tsv pins the intermediate content and revisions.
-revisions.tsv describes the 27 profile inputs. public.sha256 checks their
-final content. SHA256 covers package files except itself and is unsigned.
 
 ## Buffer lifetime
 
