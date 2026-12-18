@@ -212,9 +212,9 @@ After building, installing, and testing the new kernel, you can remove the build
 rm -rf "$HOME/MyDriver"
 ```
 
-## Updates
+## System updates
 
-- [Updating OpenBSD with the FaceTime HD driver](README_UPDATE.md)
+- [Updating OpenBSD with the FaceTime HD driver](https://github.com/foxlib/facetimehd-openbsd/install/README_UPDATE.md)
 
 ## Licensing
 
