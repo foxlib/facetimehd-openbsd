@@ -212,8 +212,10 @@ After building, installing, and testing the new kernel, you can remove the build
 rm -rf "$HOME/MyDriver"
 ```
 
-## Updates and licensing
+## Updates
 
-Return to the stock kernel before running `syspatch` or upgrading OpenBSD. The build script uses a fixed source baseline. It does not yet incorporate newer fixes from the stable branch automatically.
+- [Updating OpenBSD with the FaceTime HD driver](README_UPDATE.md)
+
+## Licensing
 
 The driver and the project’s original additions are distributed under [GPL-2.0-only](LICENSE). OpenBSD files retain their original licenses. This repository contains no prebuilt kernels or Apple binaries.
