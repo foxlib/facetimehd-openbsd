@@ -10,7 +10,7 @@ export PATH LC_ALL
 unset CDPATH ENV
 die() { echo "ERROR: $*" >&2; exit 1; }
 usage() {
-    echo "Usage: sh activate.sh [--status | --check | --activate [--switch-image] | --restore]"
+    echo "Usage: sh activate.sh [--check-e035 | --activate-e035 | --previous | --status | --check | --activate [--switch-image] | --restore]"
 }
 exists() { [ -e "$1" ] || [ -L "$1" ]; }
 regular() {
@@ -49,7 +49,7 @@ if [ "$(id -u)" != 0 ]; then
         *) die "First boot the matching build: boot /bsd.fthd-reads3";;
         esac
         ;;
-    --status|--restore) ;;
+    --check-e035|--activate-e035|--previous|--status|--restore) ;;
     *) usage; exit 2;;
     esac
     case "$0" in /*) script=$0;; *) script=$PWD/$0;; esac
@@ -59,7 +59,7 @@ fi
 mode=$2
 switch=$3
 expected=$4
-case "$mode" in --status|--check|--activate|--restore) ;; *) exit 2;; esac
+case "$mode" in --check-e035|--activate-e035|--previous|--status|--check|--activate|--restore) ;; *) exit 2;; esac
 trial=/bsd.fthd-reads3
 primary=/bsd
 old=/bsd.old
@@ -96,7 +96,7 @@ parse_conf() {
 }
 show_status() {
     sysctl kern.version
-    for path in "$primary" "$old" "$trial" "$conf"; do
+    for path in "$primary" /bsd.previous /bsd.fthd-e035 "$old" "$trial" "$conf"; do
         if exists "$path"; then regular "$path"; sha256 "$path"; else echo "Absent: $path"; fi
     done
     if exists "$conf"; then cat "$conf"; else echo "Default image /bsd"; fi
@@ -116,6 +116,92 @@ if [ "$mode" = --status ]; then show_status; exit 0; fi
 kernel "$primary"
 current=$(digest "$primary")
 before=$(confhash)
+# Local migration of the tested READS3 installation. Keep its rollback record
+# intact. A restore from E035 first returns to READS3 and then uses the
+# original restore path. Both steps can be resumed after an interruption.
+e035=/bsd.fthd-e035
+prev=/bsd.previous
+eh=a5db02eb385dbea5757b4ccf57ee570fd804298d7d4af209cf0aa97043bcff00
+rh=b90282f4373105db81f2411dea73d59e34c84c23494b57bab18fc9f627a160fc
+oh=481e78e60d0df83a1cc5169fa7c02c7a12b3d341e313baf223851dc169a365f5
+validate_chain() {
+    if exists "$state" || exists "$classic"; then die "Multiple rollback records"; fi
+    regular "$legacy"
+    read -r base_hash stock_hash unused cfg < "$legacy"
+    [ "$base_hash" = "$rh" ] && [ "$stock_hash" = "$oh" ] || die "Unexpected READS3 record"
+    [ "$(confhash)" = "$cfg" ] && [ "$(parse_conf)" = /bsd ] || die "Check boot.conf"
+    kernel "$old"; same "$old" "$oh"
+    kernel "$primary"; same "$primary" "$current"
+    case "$current" in "$eh"|"$rh") ;; *) die "Unexpected current /bsd";; esac
+    if exists "$prev"; then kernel "$prev"; same "$prev" "$rh"
+    elif [ "$current" = "$eh" ]; then die "Missing /bsd.previous"; fi
+}
+switch_e035() {
+    validate_chain
+    case "$mode" in
+    --check-e035|--activate-e035)
+        kernel "$e035"; same "$e035" "$eh"
+        case "$(sysctl -n kern.version)" in
+        "OpenBSD 8.0-stable (FTHD80E035) #0:"*) ;;
+        *) die "First boot /bsd.fthd-e035";;
+        esac
+        if [ "$current" = "$eh" ]; then echo "Already active on disk"; return; fi
+        next_file=$e035; next_hash=$eh;;
+    --previous|--restore)
+        if [ "$current" = "$rh" ]; then echo "READS3 already selected"; return; fi
+        next_file=$prev; next_hash=$rh;;
+    esac
+    avail=$(df -Pk / | awk 'END {print $4}')
+    need=$(( ($(stat -f %z "$primary") + $(stat -f %z "$next_file")) / 1024 + 8192 ))
+    [ "$avail" -ge "$need" ] || die "Insufficient space on /"
+    echo "From $current to $next_hash. Original /bsd.old verified."
+    if [ "$mode" = --check-e035 ]; then echo "PASS: read-only E035 check"; return; fi
+    mkdir "$lock" || die "Inspect $lock"
+    trap 'rm -rf "$lock"' EXIT
+    trap 'exit 1' HUP INT TERM
+    validate_chain
+    install -o root -g wheel -m 600 "$next_file" "$lock/next"
+    same "$lock/next" "$next_hash"
+    if ! exists "$prev"; then
+        install -o root -g wheel -m 600 "$primary" "$lock/previous"
+        same "$lock/previous" "$rh"
+        ln "$lock/previous" "$prev"
+        rm "$lock/previous"
+    fi
+    # Exercise both rollback copies on the target filesystem before commit.
+    for from in "$prev" "$old"; do
+        install -o root -g wheel -m 600 "$from" "$lock/probe"
+        mv -f "$lock/probe" "$lock/restored"
+        same "$lock/restored" "$(digest "$from")"
+        rm "$lock/restored"
+    done
+    echo "PASS: rollback copies staged and verified"
+    sync
+    validate_chain
+    same "$prev" "$rh"
+    same "$next_file" "$next_hash"
+    mv -f "$lock/next" "$primary"
+    sync
+    same "$primary" "$next_hash"
+    same "$old" "$oh"
+    same "$prev" "$rh"
+    sha256 "$primary" "$prev" "$old"
+    rmdir "$lock"
+    trap - EXIT HUP INT TERM
+    echo "PASS: default changed. Reboot required."
+}
+case "$mode" in
+--check-e035|--activate-e035|--previous) switch_e035; exit 0;;
+--restore)
+    if [ "$current" = "$eh" ] && exists "$legacy"; then
+        switch_e035
+        current=$(digest "$primary")
+    fi;;
+--check|--activate)
+    if [ "$current" = "$eh" ] || exists "$legacy"; then
+        die "Managed installation. Use --check-e035, --activate-e035, --previous or --restore."
+    fi;;
+esac
 if [ "$mode" != --restore ]; then
     valid "$expected"
     kernel "$trial"
