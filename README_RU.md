@@ -218,7 +218,7 @@ rm -rf "$HOME/MyDriver"
 ядра с сохранением драйвера FaceTime HD используйте скрипт
 [update.sh](install/update.sh).
 
-Подробная инструкция — [Обновление ядра](install/README_UPDATE_RU.md).
+- [Инструкция на русском языке](README_UPDATE_RU.md)
 
 ## Лицензия
 
