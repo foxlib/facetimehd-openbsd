@@ -214,7 +214,7 @@ rm -rf "$HOME/MyDriver"
 
 ## System updates
 
-- [Updating OpenBSD with the FaceTime HD driver](https://github.com/foxlib/facetimehd-openbsd/install/README_UPDATE.md)
+- [Updating OpenBSD with the FaceTime HD driver](https://github.com/foxlib/facetimehd-openbsd/blob/main/install/README_UPDATE.md)
 
 ## Licensing
 
