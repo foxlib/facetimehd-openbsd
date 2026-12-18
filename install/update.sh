@@ -1,20 +1,385 @@
 #!/bin/ksh
 # SPDX-License-Identifier: GPL-2.0-only
-# r3: --status offline, --check prepares once, --install publishes only
+# r7: --status offline, --check prepares once, --install publishes only
 # a matching checked build. --system is restricted to official releases.
 # Keep ~/MyDriver/errata.* and update-state. Local files must be trusted.
-# OpenBSD 8.0 amd64 / foxlib READS3. Run as a regular user.
+# OpenBSD 8.0 amd64 / foxlib READS3. Only --user-* runs as root.
 set -eu
 umask 077
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 LC_ALL=C
 export PATH LC_ALL
-unset CDPATH ENV MAKEFLAGS MAKEOBJDIR MAKEOBJDIRPREFIX
+unset CDPATH ENV MAKEFLAGS MAKEOBJDIR MAKEOBJDIRPREFIX DESTDIR
 die() { echo "STOP: $*" >&2; exit 1; }
 mode=${1:---check}
-case "$mode" in --status|--check|--install|--system) ;; *) die "Use --status, --check, --install or --system";; esac
-[ "$#" -le 1 ] || die "One mode only"
+reviewed=
+if [ "$#" -gt 1 ]; then
+    [ "$#" = 2 ] || die "Too many arguments"
+    case "$mode" in --user-rollback-check|--user-rollback) ;; *) die "One mode only";; esac
+    case "$2" in --reviewed-libc=*) reviewed=${2#*=};; *) die "Expected --reviewed-libc=SHA256";; esac
+    case "$reviewed" in *[!0-9a-f]*) die "Invalid digest";; esac
+    [ "${#reviewed}" = 64 ] || die "Invalid digest"
+fi
 [ "$(uname -sr)" = "OpenBSD 8.0" ] && [ "$(machine)" = amd64 ] || die "OpenBSD 8.0 amd64 required"
+case "$mode" in
+--help)
+    echo "Regular user: --status | --audit | --check (default) | --install (trial kernel only) | --system (stock release)"
+    echo "With doas: --user-status | --user-prepare | --user-resume | --user-install | --user-rollback-check | --user-rollback"
+    echo "Emergency rollback only: optional --reviewed-libc=SHA256 for an independently reviewed relink"
+    exit 0;;
+--user-*)
+    [ "$(id -u)" = 0 ] || die "Use doas /bin/ksh update.sh $mode"
+base=https://cdn.openbsd.org/pub/OpenBSD
+key=/etc/signify/openbsd-80-base.pub
+# /usr/obj can be group writable. Never execute root builds below it.
+w=/var/fthd-userland-038
+[ ! -L "$w" ] || die "Invalid work path"
+cd /
+checkdir() {
+    [ -d "$w" ] && [ "$(stat -f %u "$w")" = 0 ] && [ "$(stat -f %Lp "$w")" = 700 ] || die "Check $w permissions"
+}
+space() {
+    free=$(df -Pk "$1" | awk 'END{print $4}')
+    echo "$1 available $free KiB, need $2 KiB"
+    [ "$free" -ge "$2" ] || die "Space on $1"
+}
+get() { ftp -o "$1" "$2" >> "$w/download.log" 2>&1 || die "Fetch $2"; }
+catalog() {
+    get "$1.sig" "$base/syspatch/8.0/amd64/SHA256.sig"
+    signify -Vep /etc/signify/openbsd-80-syspatch.pub -x "$1.sig" -m "$1.sha"
+    grep -q '^SHA256 (syspatch80-038_libcauth.tgz)' "$1.sha" || die "Missing erratum 038"
+    awk '/^SHA256 / {sub(/^SHA256 \(syspatch80-/,""); if ($0+0>38) exit 1}' "$1.sha" || die "Newer errata published. Check for superseding userland fixes."
+}
+check_targets() {
+    awk 'NF!=3 || length($1)!=64 || length($2)!=64 || $1~/[^a-f0-9]/ || $2~/[^a-f0-9]/ {exit 1}
+    seen[$3]++ {exit 1}
+    $3=="/usr/libexec/syslogd-parent"{p++; next}
+    $3=="/usr/share/relink/usr/lib/libc.so.104.0.a"{a++;next}
+    $3=="/usr/sbin/syslogd"{s++; next}
+    $3=="/usr/lib/libc.so.104.0"{c++;next}
+    $3=="/usr/lib/libexpat.so.17.1"{e++;next}
+    $3~/^\/usr\/lib\/lib(c|expat)(_p)?\.a$/{next}
+    {exit 1} END {if(NR!=9||a!=1||c!=1||e!=1||s!=1||p!=1)exit 1}' "$planfile" || die "Unexpected install plan"
+}
+validate_plan() {
+    for f in "$readyfile" "$planfile"; do
+        [ -s "$f" ] && [ ! -L "$f" ] || die "Missing $f"
+    done
+    [ "$(sha256 -q "$planfile")" = "$(cat "$readyfile")" ] || die "Plan changed"
+    check_targets
+}
+old_ok() {
+    [ -f "backup$file" ] && [ ! -L "backup$file" ] &&
+        [ "$(sha256 -q "backup$file")" = "$orig" ]
+}
+live_hash() {
+    [ -f "$file" ] && [ ! -L "$file" ] || die "Invalid $file"
+    actual=$(sha256 -q "$file")
+}
+lib=/usr/lib/libc.so.104.0
+arc=/usr/share/relink/usr/lib/libc.so.104.0.a
+planfile=plan
+readyfile=ready
+[ ! -L "$w/r6" ] || die "Invalid receipt path"
+if [ -d "$w/r6" ]; then planfile=r6/plan; readyfile=r6/ready; fi
+check_hash() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ "$(sha256 -q "$1")" = "$2" ] || die "Hash or type: $1"
+}
+calls038() {
+    objdump -d "$1" > "$tmp/dis" || return 1
+    awk '
+    /^[[:space:]]*[[:xdigit:]]+ <[^>]*>:/ {
+        inside=($0 ~ /<(_libc_)?auth_usercheck>:/); n=0; next
+    }
+    inside && /[[:space:]]callq?[[:space:]]/ {
+        if ($0 ~ /<(_libc_)?auth_verify>/) n=1
+        else if(n==1 && /<(_libc_)?auth_getstate>/) n=2
+        else if(n==2 && /<(_libc_)?auth_check_expire>/) n=3
+        else if(n==3 && /<(_libc_)?login_close>/) ok=1
+        else n=0
+    }
+    END {exit !ok}' "$tmp/dis"
+}
+if [ "$1" = --user-prepare ] && [ ! -e "$w" ]; then
+    space /var 1300000
+    mkdir -m 700 "$w"
+    cd "$w"
+    echo "Work directory: $w"
+    catalog catalog
+    get SHA256.sig "$base/8.0/SHA256.sig"
+    get src.tar.gz "$base/8.0/src.tar.gz"
+    signify -C -p "$key" -x SHA256.sig src.tar.gz
+    mkdir src stage backup
+    : > build.log
+    tar tzf src.tar.gz > entries
+    if grep -q '^lib/libc/Makefile$' entries; then prefix=
+    elif grep -q '^\./lib/libc/Makefile$' entries; then prefix=./
+    else die "Unknown source archive layout"; fi
+    (cd src && tar xzf ../src.tar.gz "${prefix}lib/libc" "${prefix}lib/libexpat" "${prefix}usr.sbin/syslogd")
+    for id in 015_libcasr 036_expat 037_syslogd 038_libcauth; do
+        get "$id.sig" "$base/patches/8.0/common/$id.patch.sig"
+        signify -Vep "$key" -x "$id.sig" -m "$id.diff"
+        grep -q "^OpenBSD 8\.0 errata ${id%%_*}," "$id.diff" || die "$id version"
+        (cd src && patch -f -F 0 -p0 < "../$id.diff") >> patch.log 2>&1 || die "$id: see $w/patch.log"
+        echo "PASS: applied $id"
+    done
+    touch applied
+fi
+case "$1" in
+--user-prepare|--user-resume)
+checkdir
+cd "$w"
+if [ -f complete ] || [ -f ready ]; then
+    validate_plan
+    echo "Existing plan. No rebuild. Run --user-status."
+    exit 0
+fi
+[ -f applied ] || die "No confirmed patch set. Inspect patch.log before recovery."
+for file in ready complete install.log installing; do
+    [ ! -e "$file" ] && [ ! -L "$file" ] || die "Already prepared or installing: $file"
+done
+[ -d stage ] && [ ! -L stage ] && [ -f build.log ] && [ ! -L build.log ] || die "Expected an existing preparation"
+mkdir lock || die "Work directory locked"
+trap 'rmdir "$w/lock"' EXIT
+verifydir=$(mktemp -d "$w/recheck.XXXXXXXX")
+echo "Verification directory: $verifydir"
+for id in 015_libcasr 036_expat 037_syslogd 038_libcauth; do
+    for f in "$id.sig" "$id.diff"; do
+        [ -s "$f" ] && [ ! -L "$f" ] || die "Missing or invalid $f"
+    done
+    out=$verifydir/$id.diff
+    signify -Vep "$key" -x "$id.sig" -m "$out" || die "Signature failure: $id"
+    if ! cmp "$out" "$id.diff"; then
+        sha256 "$out" "$id.diff"
+        die "Signed content differs: $id. Original files preserved."
+    fi
+    echo "PASS: $id signature and contents"
+done
+# Restore the missing sibling of lib/libc from the signed release set.
+for f in SHA256.sig src.tar.gz; do
+    [ -s "$f" ] && [ ! -L "$f" ] || die "Check $f"
+done
+signify -C -p "$key" -x SHA256.sig src.tar.gz || die "Source set verification failed"
+for d in src src/lib src/lib/libc; do
+    [ -d "$d" ] && [ ! -L "$d" ] || die "Check $d"
+done
+tar tzf src.tar.gz > "$verifydir/list"
+hdr=lib/csu/os-note-elf.h
+if grep -Fxq "$hdr" "$verifydir/list"; then prefix=
+elif grep -Fxq "./$hdr" "$verifydir/list"; then prefix=./
+else die "$hdr missing from src.tar.gz"; fi
+(cd "$verifydir" && tar xzf "$w/src.tar.gz" "${prefix}lib/csu")
+[ -s "$verifydir/$hdr" ] && [ ! -L "$verifydir/$hdr" ] || die "Missing extracted header"
+[ ! -L src/lib/csu ] || die "Unexpected csu symlink"
+if [ -e src/lib/csu ]; then
+    diff -r "$verifydir/lib/csu" src/lib/csu || die "Existing csu differs. Preserved."
+else
+    mv "$verifydir/lib/csu" src/lib/csu
+fi
+[ -s "src/$hdr" ] || die "Check src/$hdr"
+echo "PASS: verified source set and src/$hdr"
+mkdir -p stage/var/db stage/usr/libexec stage/usr/lib/pkgconfig stage/usr/libdata/pkgconfig stage/usr/share/pkgconfig
+echo "PASS: staging directories ready"
+trap 'rc=$?; rmdir "$w/lock"; if [ "$rc" -ne 0 ]; then tail -30 "$w/build.log"; fi' EXIT
+    # Private obj directories instead of links into shared /usr/obj.
+    mkdir -p stage/usr/lib stage/usr/libdata stage/usr/sbin stage/usr/include
+    for n in 1 2 3 4 5 6 7 8 9; do mkdir -p "stage/usr/share/man/man$n"; done
+    for part in lib/libexpat usr.sbin/syslogd lib/libc; do
+        echo "Building $part. Log $w/build.log"
+        (set -e
+         cd "$w/src/$part"
+         mkdir -p obj
+         umask 022
+         make all
+         make DESTDIR="$w/stage" install
+        ) >> "$w/build.log" 2>&1
+    done
+    trap 'rmdir "$w/lock"' EXIT
+    cd "$w/stage"
+    for f in usr/sbin/syslogd usr/libexec/syslogd-parent; do
+        [ -x "$f" ] || die "Missing executable $f"
+        echo "STAGED /$f"
+    done
+    find usr var -type f > "$w/staged-files"
+    : > "$w/plan"
+    for f in usr/lib/libexpat.so.* usr/lib/libexpat*.a usr/sbin/syslogd usr/libexec/syslogd-parent usr/lib/libc*.a usr/share/relink/usr/lib/libc.so.104.0.a usr/lib/libc.so.*; do
+        [ -f "$f" ] || continue
+        case "$f" in usr/share/relink/usr/lib/libc.so.104.0.a|usr/lib/libc.a|usr/lib/libc_p.a|usr/lib/libc_pic.a|usr/lib/libc.so.*|usr/lib/libexpat*|usr/sbin/syslogd|usr/libexec/syslogd-parent) ;; *) continue;; esac
+        [ -s "$f" ] && [ ! -L "$f" ] && [ -f "/$f" ] && [ ! -L "/$f" ] || die "Check ABI or missing target /$f"
+        new=$(sha256 -q "$f")
+        orig=$(sha256 -q "/$f")
+        echo "$new $orig /$f" >> "$w/plan"
+    done
+    planfile=$w/plan
+    check_targets
+    sha256 -q "$w/plan" > "$w/ready.tmp"
+    mv "$w/ready.tmp" "$w/ready"
+    cat "$w/plan"
+    echo "READY: staged binaries only. No system files installed."
+    ;;
+--user-status)
+    if [ ! -e "$w" ]; then echo "No local 038 receipt. Installation state unknown."; exit 2; fi
+    checkdir
+    cd "$w"
+    validate_plan
+    phase=prepared
+    if [ -f complete ]; then phase=installed; fi
+    if [ -f installing ]; then phase=interrupted; fi
+    if [ -f restoring ]; then phase=restoring; fi
+    if [ -f restored ]; then phase=restored; fi
+    echo "USERLAND 036-038 phase=$phase"
+    if [ -e lock ]; then die "Busy or interrupted. Inspect $w/lock"; fi
+    tmp=$(mktemp -d "$w/probe.XXXXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    changed=0
+    bad=0
+    backups=0
+    while read -r new orig file; do
+        live_hash
+        if [ "$file" = "$lib" ]; then digest_before=$actual; fi
+        expected=$orig
+        if [ "$phase" = installed ]; then expected=$new; fi
+        if [ "$actual" = "$expected" ]; then echo "MATCH $file"
+        elif [ "$file" = "$lib" ] && [ "$phase" = installed ] && [ "$actual" != "$orig" ]; then
+            changed=1
+            echo "DIFF dynamic libc SHA256=$actual"
+        elif [ "$actual" = "$orig" ]; then echo "ORIGINAL $file"; bad=1
+        else echo "DIFF $file SHA256=$actual (check updates or library reordering)"; bad=1; fi
+        if [ "$phase" != prepared ]; then
+            if old_ok; then backups=$((backups+1)); else echo "BAD BACKUP $file"; bad=1; fi
+        fi
+    done < "$planfile"
+    if [ "$phase" != prepared ]; then echo "Verified backups: $backups/9"; fi
+    case "$phase" in interrupted|restoring) bad=1;; esac
+    [ "$bad" = 0 ] || die "Review state. No changes."
+    if [ "$phase" = installed ]; then
+        calls038 "$lib" || die "038 call sequence missing or unrecognized"
+        check_hash "$lib" "$digest_before"
+        echo "PASS: 038 call sequence in auth_usercheck and exact relink archive"
+        if [ "$changed" = 1 ]; then
+            echo "REVIEW: compatible with reordering, not proof of file integrity. Strict rollback blocked."
+            exit 2
+        fi
+    fi
+    ;;
+--user-rollback-check|--user-rollback)
+    checkdir
+    cd "$w"
+    validate_plan
+    [ ! -e restored ] || die "Already rolled back"
+    [ -f complete ] || [ -f installing ] || die "No installation record"
+    [ ! -e lock ] || die "Busy or interrupted"
+    case "$(sysctl -n kern.version)" in *"(FTHD80E035)"*) ;; *) die "Rollback requires E035";; esac
+    if [ "$1" = --user-rollback ]; then
+        mkdir lock || die "Busy"
+        trap 'rmdir "$w/lock"' EXIT
+    fi
+    # A reviewed hash is an explicit local exception, never a new baseline.
+    # It cannot authorize replacement of any other file or a mixed installation.
+    if [ -n "$reviewed" ]; then
+        [ -f complete ] && [ ! -e installing ] || die "Requires completed installation"
+        tmp=$(mktemp -d "$w/probe.XXXXXXXX")
+        if [ "$1" = --user-rollback ]; then
+            trap 'rm -rf "$tmp"; rmdir "$w/lock"' EXIT
+        else
+            trap 'rm -rf "$tmp"' EXIT
+        fi
+        check_hash "$lib" "$reviewed"
+        calls038 "$lib" || die "Missing 038 calls in reviewed libc"
+        check_hash "$lib" "$reviewed"
+    fi
+    while read -r new orig file; do
+        old_ok || die "Backup mismatch $file"
+        live_hash
+        if [ -n "$reviewed" ] && [ "$file" != "$lib" ] && [ ! -e restoring ]; then
+            [ "$actual" = "$new" ] || die "Other installed target differs: $file"
+        fi
+        case "$actual" in
+        "$orig") echo "Already original $file";;
+        "$new") echo "Would restore $file";;
+        *)
+            [ "$file" = "$lib" ] && [ -n "$reviewed" ] && [ "$actual" = "$reviewed" ] ||
+                die "Unexpected live hash $file. No overwrite."
+            echo "Would restore explicitly reviewed libc $actual";;
+        esac
+    done < "$planfile"
+    if [ -n "$reviewed" ]; then check_hash "$lib" "$reviewed"; fi
+    if [ "$1" = --user-rollback-check ]; then echo "PASS: rollback preflight only"; exit 0; fi
+    space /usr 131072
+    if [ -n "$reviewed" ]; then printf '%s\n' "$reviewed" >> rollback-reviewed; fi
+    date > restoring
+    while read -r new orig file; do
+        live_hash
+        [ "$actual" != "$orig" ] || continue
+        if [ "$actual" != "$new" ]; then
+            [ "$file" = "$lib" ] && [ -n "$reviewed" ] && [ "$actual" = "$reviewed" ] || die "Changed $file"
+        fi
+        old_ok || die "Changed backup $file"
+        g=$(stat -f %g "backup$file")
+        m=$(stat -f %Lp "backup$file")
+        install -o root -g "$g" -m "$m" "backup$file" "$file"
+        [ "$(sha256 -q "$file")" = "$orig" ] || die "Restore failed $file"
+        echo "RESTORED $file"
+    done < "$planfile"
+    sync
+    mv restoring restored
+    echo "Rollback complete. Security fixes removed. Reboot."
+    ;;
+--user-install)
+    checkdir
+    cd "$w"
+    validate_plan
+    [ ! -e restored ] && [ ! -e restoring ] || die "Rollback recorded"
+    [ ! -f complete ] || die "Already installed. Use --user-status"
+    [ "$planfile" = plan ] || die "Migrated receipt is for status and rollback only"
+    case "$(sysctl -n kern.version)" in *"(FTHD80E035)"*) ;; *) die "Boot tested E035 first";; esac
+    [ -f /bsd.fthd-e035 ] && cmp -s /bsd /bsd.fthd-e035 || die "Default differs from local E035"
+    mkdir lock || die "Inspect prior installation"
+    trap 'rmdir "$w/lock"' EXIT
+    [ ! -e installing ] && [ ! -e install.log ] || die "Prior installation started. Inspect --user-status and backup."
+
+    tmp=$(mktemp -d "$w/probe.XXXXXXXX")
+    trap 'rm -rf "$tmp"; rmdir "$w/lock"' EXIT
+    calls038 "stage$lib" || die "Missing 038 calls in staged libc"
+    ar p "stage$arc" authenticate.so > "$tmp/auth.o"
+    [ -s "$tmp/auth.o" ] && cmp "$tmp/auth.o" src/lib/libc/obj/authenticate.so || die "Wrong authentication object"
+    catalog latest
+    cmp latest.sha catalog.sha || die "Catalog changed"
+    space /usr 131072
+    space /var 131072
+    while read -r new orig file; do
+        check_hash "$file" "$orig"
+        check_hash "stage$file" "$new"
+        if [ -e "backup$file" ]; then old_ok || die "Existing backup differs $file"; fi
+    done < "$planfile"
+    while read -r new orig file; do
+        mkdir -p "backup${file%/*}"
+        if [ ! -e "backup$file" ]; then cp -p "$file" "backup$file"; fi
+        [ "$(sha256 -q "backup$file")" = "$orig" ] || die "Backup $file"
+    done < "$planfile"
+    date > installing
+    sync
+    echo "READY: backups verified. Installing 036-038."
+    while read -r new orig file; do
+        check_hash "$file" "$orig"
+        check_hash "stage$file" "$new"
+        install -o root -g "$(stat -f %g "$file")" -m "$(stat -f %Lp "$file")" "stage$file" "$file"
+        [ "$(sha256 -q "$file")" = "$new" ] || die "Verify $file"
+        if [ "$file" = "$arc" ]; then sync; fi
+        echo "INSTALLED $file" | tee -a install.log
+    done < "$planfile"
+    sync
+    mv installing complete
+    sync
+    echo "PASS: files installed. Reboot before relying on the running services."
+    ;;
+*) die "Unknown mode";;
+esac
+
+    exit 0;;
+--status|--audit|--check|--install|--system) ;;
+*) die "See --help";;
+esac
 [ "$(id -u)" != 0 ] || die "Run without doas"
 case "$HOME" in /*) ;; *) die HOME;; esac
 case "$HOME" in *[!A-Za-z0-9_./-]*) die "Unsupported HOME path";; esac
@@ -64,7 +429,7 @@ inventory() {
         read -r digest source fingerprint < "$record" || die "Invalid record"
         echo "CHECKED $source/bsd SHA256=$digest"
     done
-    echo "Userland installation state unknown on -stable."
+    echo "Userland: use doas /bin/ksh update.sh --user-status"
 }
 if [ "$mode" = --status ]; then inventory; exit 0; fi
 w=$(mktemp -d "$root/errata.XXXXXXXX")
@@ -150,6 +515,20 @@ while read -r id; do
         echo "USERLAND $id (outside kernel build)"
     fi
 done < audit
+review=0
+while read -r id; do
+    case "$id" in
+    036_expat|037_syslogd|038_libcauth) ;;
+    *) echo "REVIEW userland $id: no automatic installation"; cat "$id.paths"; review=1;;
+    esac
+done < userland
+if [ "$mode" = --audit ]; then
+    inventory
+    [ -s kernel ] || die "No kernel diffs found"
+    echo "Latest kernel erratum: $(tail -1 kernel). No build or installation."
+    [ "$review" = 0 ] || exit 2
+    exit 0
+fi
 [ -s kernel ] || die "No kernel diffs found"
 last=$(tail -1 kernel)
 dst=/bsd.fthd-e${last%%_*}
