@@ -15,7 +15,7 @@ This driver draws on [patjak/facetimehd](https://github.com/patjak/facetimehd) a
 
 **READS3 is an experimental kernel.** Eight patches reproduce the configuration tested on the A1398. They also affect video(4), UVM, diagnostic sysctls, the keyboard, ACPI, suspend and resume, and the system clock. The driver checks the PCIe topology, the 25 MHz reference clock, and the layout of ISP data structures. See the [patch overview](REVIEW.md) for details.
 
-**Quick start** — Install the firmware and download build.sh. The script installs a separate kernel at `/bsd.fthd-reads3`. You can boot it once to test the camera. If the tests pass, use `activate.sh` to make it the default.
+**Quick start** — Install the firmware and download build.sh. The script installs a separate kernel at `/bsd.fthd-reads3`. You can boot it once to test the camera. If the tests pass, use activate.sh to make it the default.
 
 ## 1. Prerequisites
 
